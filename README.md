@@ -27,8 +27,6 @@
 | `scratch/intake-eval/` | 评测。`box_eval.py`（人工标注框选评测）、`bench_recognition.py`（benchmark 图识别率）、`ui_smoke.py`（无头端到端检查）、`gt.json`（229 个结构 / 20 页标注）。 |
 | `.cursor/skills/verify-intake/` | 对比窗口的验收技能。 |
 | `.cursor/skills/verify-extract/` | 提取窗口的验收技能（打开、拒绝、复制、翻页、截图、框选）。 |
-| `scratch/arena-window/` | 窗口启动方案的综合记录。 |
-| `scratch/_backup_2026-11-16/` | 改造前备份。 |
 
 ## 运行
 
