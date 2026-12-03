@@ -14,6 +14,8 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from urllib.parse import parse_qs, unquote, urlparse
@@ -21,6 +23,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 PROTO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "intake-prototypes")
 sys.path.insert(0, PROTO)
 
+import fitz  # noqa: E402
 import prototype as page  # noqa: E402
 from PIL import Image  # noqa: E402
 
@@ -33,7 +36,12 @@ PORT = 8766
 ALLOWED = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 
 LOCK = threading.Lock()
+VIEW = threading.Lock()
 LAUNCH_FILE = ""
+TRACE_PATH = os.environ.get("STRUCTURE_INTAKE_TRACE", "").strip()
+_TRACE_LOCK = threading.Lock()
+_TRACE_T0 = time.perf_counter()
+_POOL = None
 MODELS = None
 JOB = {"id": "", "clips": {}, "view": None, "folder": "", "source": "", "kind": "", "serial": {}}
 PREVIEW_SCALE = 1.15   # preview pixels per PDF point
@@ -71,7 +79,46 @@ def _sta_worker():
                 done["event"].set()
 
 
+def _trace_file():
+    if not TRACE_PATH:
+        return ""
+    if TRACE_PATH == "1":
+        os.makedirs(JOBS, exist_ok=True)
+        return os.path.join(JOBS, "trace.jsonl")
+    return TRACE_PATH
+
+
+@contextmanager
+def span(name, **meta):
+    """Local timing. Off unless STRUCTURE_INTAKE_TRACE is set. Never shown in the window."""
+    if not TRACE_PATH:
+        yield
+        return
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        rec = {
+            "name": name,
+            "seconds": round(time.perf_counter() - started, 4),
+            "at": round(time.perf_counter() - _TRACE_T0, 4),
+        }
+        for key, value in meta.items():
+            if value is None or isinstance(value, (str, int, float)):
+                rec[key] = value
+        try:
+            with _TRACE_LOCK:
+                with open(_trace_file(), "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+
 def on_sta(func, *args):
+    # ChemDraw COM is the only caller that needs the STA thread. Before that
+    # thread exists (--check), run the call inline so it cannot wait forever.
+    if STA_WAKE is None:
+        return func(*args)
     import win32event
     done = {"event": threading.Event()}
     STA.put((func, args, done))
@@ -89,6 +136,47 @@ def models():
     return MODELS
 
 
+def predict_pool():
+    """One thread owns MolNexTR so the load and every forward stay off the ChemDraw thread."""
+    global _POOL
+    if _POOL is None:
+        _POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="molnextr")
+    return _POOL
+
+
+def warm_model():
+    try:
+        holder = models()
+        if holder.molnextr is None:
+            with span("model_load", warm=1):
+                holder.load_molnextr()
+    except Exception:
+        return
+
+
+def draw_molblock(mdl, block, png):
+    with span("chemdraw"):
+        return on_sta(page.render_molblock, mdl, block, png)
+
+
+def publish(view, clips):
+    pages = []
+    for src in view.get("pages") or []:
+        pages.append({
+            **src,
+            "frames": [dict(frame) for frame in src.get("frames") or []],
+            "structures": [dict(item) for item in src.get("structures") or []],
+        })
+    snap = dict(view)
+    snap["pages"] = pages
+    with VIEW:
+        JOB["view"] = view
+        JOB["clips"] = clips
+        JOB["published"] = snap
+        JOB["id"] = view.get("id", "")
+        JOB["kind"] = view.get("kind", "")
+
+
 def safe_name(name):
     base = os.path.basename(name or "").replace("\\", "").replace("/", "")
     return base[:180] or "未命名"
@@ -100,18 +188,23 @@ def extension_of(name):
 
 def predict_file(path):
     letterbox = page.image_ratio(path) >= 2
+    holder = models()
+    if holder.molnextr is None:
+        with span("model_load"):
+            holder.load_molnextr()
     model = None
     saved = None
     boxed = None
     try:
-        if letterbox:
-            models().load_molnextr()
-            model = models().molnextr
-            saved = model.transform
-            model.transform = page.square_model_transform()
-            boxed = page.letterboxed_copy(path)
-            return models().predict_molnextr(boxed)
-        return models().predict_molnextr(path)
+        with span("molnextr", letterbox=int(bool(letterbox))):
+            if letterbox:
+                holder.load_molnextr()
+                model = holder.molnextr
+                saved = model.transform
+                model.transform = page.square_model_transform()
+                boxed = page.letterboxed_copy(path)
+                return holder.predict_molnextr(boxed)
+            return holder.predict_molnextr(path)
     finally:
         if model is not None:
             model.transform = saved
@@ -165,17 +258,12 @@ def clip_of(packed):
     return os.path.normpath(os.path.join(page.ROOT, rel))
 
 
-def blank_page_png(pdf_path, folder):
-    import fitz
-    os.makedirs(folder, exist_ok=True)
-    dest = os.path.join(folder, "source.png")
-    doc = fitz.open(pdf_path)
-    try:
-        pix = doc[0].get_pixmap(matrix=fitz.Matrix(1.15, 1.15), alpha=False)
-        pix.save(dest)
-        return dest, pix.width, pix.height, doc[0].number + 1
-    finally:
-        doc.close()
+def save_preview(pg, dest, scale):
+    """Same pixels as render_page_preview with no boxes, without opening the PDF again."""
+    pix = pg.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    image.save(dest)
+    return pix.width, pix.height
 
 
 SIDE_NAMES = {"left": "左边", "right": "右边", "top": "上边", "bottom": "下边", "inside": "框内"}
@@ -244,13 +332,9 @@ def review_notes(block):
     return notes
 
 
-def recognize_crop(crop, page_dir, index, url):
-    """MolNexTR on one crop, then the ChemDraw render. Returns (public structure, clip path, ok)."""
-    try:
-        pred = predict_file(crop)
-    except Exception as exc:
-        return failed_structure(str(exc)[:160]), "", False
-    packed, ok = page.render_prediction(models(), page_dir, index, pred)
+def pack_prediction(pred, page_dir, index, url):
+    """ChemDraw render for one MolNexTR result. The model call has already finished."""
+    packed, ok = page.render_prediction(models(), page_dir, index, pred, draw=draw_molblock)
     out = public_structure(packed, url)
     out["pending"] = False
     out["review"] = review_notes(page.clear_either_doubles(pred.get("molfile") or "")) if ok else []
@@ -259,77 +343,144 @@ def recognize_crop(crop, page_dir, index, url):
     return out, clip_of(packed), ok
 
 
-def pdf_structure(found, number, page_dir, job_id):
-    """One detected structure: recognize its clean crop, or hold it for review."""
-    index = next_index(page_dir)
-    if found["touch"]:
-        return pending_structure(found["touch"]), "", False
-    crop = os.path.join(page_dir, f"crop{index:02d}.png")
-    Image.fromarray(found["crop"]).save(crop)
-    return recognize_crop(crop, page_dir, index, f"/jobs/{job_id}/p{number}/s{index:02d}.png")
+def recognize_crop(crop, page_dir, index, url):
+    """MolNexTR on one crop, then the ChemDraw render. Returns (public structure, clip path, ok)."""
+    try:
+        pred = predict_pool().submit(predict_file, crop).result()
+    except Exception as exc:
+        return failed_structure(str(exc)[:160]), "", False
+    return pack_prediction(pred, page_dir, index, url)
+
+
+def recognize_found(found, number, page_dir, job_id):
+    """Recognize one page. The next MolNexTR runs while ChemDraw draws the current crop."""
+    metas = []
+    for item in found:
+        index = next_index(page_dir)
+        if item["touch"]:
+            metas.append({"pending": True, "item": item, "index": index})
+            continue
+        crop = os.path.join(page_dir, f"crop{index:02d}.png")
+        url = f"/jobs/{job_id}/p{number}/s{index:02d}.png"
+        metas.append({"pending": False, "item": item, "index": index, "crop": crop, "url": url})
+
+    def kick(meta):
+        Image.fromarray(meta["item"]["crop"]).save(meta["crop"])
+        return predict_pool().submit(predict_file, meta["crop"])
+
+    def find_crop(start):
+        for pos in range(start, len(metas)):
+            if not metas[pos]["pending"]:
+                return pos
+        return None
+
+    fut = None
+    fut_at = find_crop(0)
+    if fut_at is not None:
+        fut = kick(metas[fut_at])
+    for pos, meta in enumerate(metas):
+        if meta["pending"]:
+            yield meta["item"], pending_structure(meta["item"]["touch"]), "", False
+            continue
+        try:
+            pred = fut.result()
+            err = None
+        except Exception as exc:
+            pred, err = None, exc
+        nxt = find_crop(pos + 1)
+        fut = kick(metas[nxt]) if nxt is not None else None
+        if err is not None:
+            yield meta["item"], failed_structure(str(err)[:160]), "", False
+        else:
+            out, clip, ok = pack_prediction(pred, page_dir, meta["index"], meta["url"])
+            yield meta["item"], out, clip, ok
 
 
 def frame_px(box, scale):
     return [round(v * scale, 2) for v in box]
 
 
-def read_pdf(pdf_path, folder, job_id):
-    import fitz
+def read_pdf(pdf_path, folder, job_id, title):
     pages = []
     clips = {}
+    view = {
+        "status": "rejected", "kind": "pdf", "reason": "", "pages": pages,
+        "name": title, "id": job_id,
+    }
     doc = fitz.open(pdf_path)
     try:
         for pg in doc:
             number = pg.number + 1
-            found = inkboxes.page_structures(pg, pad_pt=CROP_PAD_PT)
-            if not found:
-                continue
-            page_dir = os.path.join(folder, f"p{number}")
+            with span("page", page=number):
+                with span("ink", page=number):
+                    found = inkboxes.page_structures(pg, pad_pt=CROP_PAD_PT)
+                if not found:
+                    continue
+                page_dir = os.path.join(folder, f"p{number}")
+                os.makedirs(page_dir, exist_ok=True)
+                source = os.path.join(page_dir, "source.png")
+                with span("preview", page=number):
+                    width, height = save_preview(pg, source, PREVIEW_SCALE)
+                scale = width / pg.rect.width
+                page_index = len(pages)
+                page_view = None
+                for item, out, clip, _ok in recognize_found(found, number, page_dir, job_id):
+                    if page_view is None:
+                        page_view = {
+                            "page": number,
+                            "source": f"/jobs/{job_id}/p{number}/source.png",
+                            "width": width,
+                            "height": height,
+                            "scale": scale,
+                            "frames": [],
+                            "structures": [],
+                        }
+                        pages.append(page_view)
+                    clips[(page_index, len(page_view["structures"]))] = clip
+                    page_view["frames"].append({
+                        "box": frame_px(item["box"], scale),
+                        "structure": len(page_view["structures"]),
+                        "pt": item["box"],
+                    })
+                    page_view["structures"].append(out)
+                    refresh_status(view)
+                    publish(view, clips)
+        if not pages:
+            page_dir = os.path.join(folder, "p1")
             os.makedirs(page_dir, exist_ok=True)
-            source = os.path.join(page_dir, "source.png")
-            page.render_page_preview(pdf_path, number - 1, [], source, scale=PREVIEW_SCALE)
-            with Image.open(source) as image:
-                width, height = image.size
-            scale = width / pg.rect.width
-            frames = []
-            structures = []
-            for item in found:
-                out, clip, _ok = pdf_structure(item, number, page_dir, job_id)
-                clips[(len(pages), len(structures))] = clip
-                frames.append({"box": frame_px(item["box"], scale), "structure": len(structures), "pt": item["box"]})
-                structures.append(out)
+            width, height = save_preview(doc[0], os.path.join(page_dir, "source.png"), PREVIEW_SCALE)
             pages.append({
-                "page": number,
-                "source": f"/jobs/{job_id}/p{number}/source.png",
+                "page": doc[0].number + 1,
+                "source": f"/jobs/{job_id}/p1/source.png",
                 "width": width,
                 "height": height,
-                "scale": scale,
-                "frames": frames,
-                "structures": structures,
+                "frames": [],
+                "structures": [],
             })
+            view["status"], view["reason"] = "rejected", "没有找到结构式。"
     finally:
         doc.close()
-    if pages:
-        view = {"status": "rejected", "kind": "pdf", "reason": "", "pages": pages}
+    if any(src.get("frames") for src in pages):
         refresh_status(view)
-        return view, clips
-    else:
-        dest, width, height, number = blank_page_png(pdf_path, os.path.join(folder, "p1"))
-        pages = [{
-            "page": number,
-            "source": f"/jobs/{job_id}/p1/source.png",
-            "width": width,
-            "height": height,
-            "frames": [],
-            "structures": [],
-        }]
-        status, reason = "rejected", "没有找到结构式。"
-    return {"status": status, "kind": "pdf", "reason": reason, "pages": pages}, clips
+    return view, clips
+
+
+def _predict_image(go):
+    def timed():
+        holder = models()
+        if holder.molnextr is None:
+            with span("model_load"):
+                holder.load_molnextr()
+        with span("molnextr", image=1):
+            return go()
+
+    return predict_pool().submit(timed).result()
 
 
 def read_image(image_path, folder, job_id, title):
     sample = page.image_via_predict(
         models(), folder, "doc", title, image_path, "structures", "", models().predict_molnextr,
+        draw=draw_molblock, runner=_predict_image,
     )
     source_name = "source" + os.path.splitext(image_path)[1].lower()
     source_file = os.path.join(folder, "doc", source_name)
@@ -372,27 +523,36 @@ def recognize(src, name, kind_hint):
     folder = os.path.join(JOBS, job_id)
     os.makedirs(folder, exist_ok=True)
     ext = extension_of(name)
-    JOB["serial"] = {}
-    if ext == ".pdf" or kind_hint == "pdf":
-        stored = os.path.join(folder, "upload.pdf")
-        if os.path.abspath(src) != os.path.abspath(stored):
-            shutil.copyfile(src, stored)
-        view, clips = read_pdf(stored, folder, job_id)
-        JOB["source"] = stored
-    else:
-        staged = stage_image(src, folder)
-        view, clips = read_image(staged, folder, job_id, safe_name(name))
-        doc_dir = os.path.join(folder, "doc")
-        JOB["serial"][doc_dir] = len(view["pages"][0]["structures"]) - 1
-        JOB["source"] = os.path.join(doc_dir, "source" + os.path.splitext(staged)[1].lower())
-    view["name"] = safe_name(name)
-    view["id"] = job_id
-    JOB["id"] = job_id
-    JOB["clips"] = clips
-    JOB["view"] = view
-    JOB["folder"] = folder
-    JOB["kind"] = view.get("kind", "")
-    return view
+    title = safe_name(name)
+    kind = "pdf" if ext == ".pdf" or kind_hint == "pdf" else "image"
+    with VIEW:
+        JOB["published"] = None
+        JOB["view"] = None
+        JOB["clips"] = {}
+        JOB["serial"] = {}
+        JOB["id"] = job_id
+        JOB["folder"] = folder
+        JOB["source"] = ""
+        JOB["kind"] = kind
+    with span("task", name=title, kind=kind):
+        if kind == "pdf":
+            stored = os.path.join(folder, "upload.pdf")
+            with span("open"):
+                if os.path.abspath(src) != os.path.abspath(stored):
+                    shutil.copyfile(src, stored)
+            JOB["source"] = stored
+            view, clips = read_pdf(stored, folder, job_id, title)
+        else:
+            with span("open"):
+                staged = stage_image(src, folder)
+            view, clips = read_image(staged, folder, job_id, title)
+            doc_dir = os.path.join(folder, "doc")
+            JOB["serial"][doc_dir] = len(view["pages"][0]["structures"]) - 1
+            JOB["source"] = os.path.join(doc_dir, "source" + os.path.splitext(staged)[1].lower())
+        view["name"] = title
+        view["id"] = job_id
+        publish(view, clips)
+        return view
 
 
 def box_overlap(a, b):
@@ -422,7 +582,6 @@ def refresh_status(view):
 
 def recognize_box(page_index, box):
     """Recognize a box the user drew on the source preview (preview pixels)."""
-    import fitz
     view = JOB.get("view")
     if not view:
         raise ValueError("先打开一份文件。")
@@ -480,6 +639,7 @@ def recognize_box(page_index, box):
         frames[replaced] = new_frame
     refresh_status(view)
     view["focus"] = {"page": page_index, "frame": replaced}
+    publish(view, JOB["clips"])
     return view
 
 
@@ -656,6 +816,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/launch-file":
             self.send_json({"path": LAUNCH_FILE})
             return
+        if path == "/api/view":
+            with VIEW:
+                snap = JOB.get("published")
+            self.send_json(snap or {})
+            return
         if path in ("/", "/index.html"):
             target = os.path.join(APP, "index.html")
         elif path.startswith("/jobs/"):
@@ -713,7 +878,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "message": "等这一份识别完。"}, 409)
             return
         try:
-            view = on_sta(recognize_box, page_index, box)
+            view = recognize_box(page_index, box)
             self.send_json({"ok": True, "view": view})
         except (ValueError, IndexError, KeyError) as exc:
             self.send_json({"ok": False, "message": str(exc) or "没有这一页。"}, 400)
@@ -760,7 +925,7 @@ class Handler(BaseHTTPRequestHandler):
         src = os.path.join(folder, "upload" + ext)
         try:
             open(src, "wb").write(body)
-            self.send_json(on_sta(recognize, src, name, "pdf" if ext == ".pdf" else "image"))
+            self.send_json(recognize(src, name, "pdf" if ext == ".pdf" else "image"))
         except Exception as exc:
             self.send_json({"status": "failed", "name": name, "reason": str(exc)[:180], "pages": []}, 500)
         finally:
@@ -781,7 +946,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"status": "failed", "name": safe_name(src), "reason": "等这一份识别完。", "pages": []}, 409)
             return
         try:
-            self.send_json(on_sta(recognize, src, os.path.basename(src), "pdf" if ext == ".pdf" else "image"))
+            self.send_json(recognize(src, os.path.basename(src), "pdf" if ext == ".pdf" else "image"))
         except Exception as exc:
             self.send_json({"status": "failed", "name": safe_name(src), "reason": str(exc)[:180], "pages": []}, 500)
         finally:
@@ -804,7 +969,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"status": "failed", "name": "截图.png", "reason": "等这一份识别完。", "pages": []}, 409)
             return
         try:
-            self.send_json(on_sta(recognize, full, "截图.png", "image"))
+            self.send_json(recognize(full, "截图.png", "image"))
         except Exception as exc:
             self.send_json({"status": "failed", "name": "截图.png", "reason": str(exc)[:180], "pages": []}, 500)
         finally:
@@ -862,6 +1027,7 @@ def main():
         webview.start(gui="edgechromium")
         return
     start_sta()
+    predict_pool().submit(warm_model)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     import webview

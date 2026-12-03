@@ -30,6 +30,27 @@ def render(page, scale=SCALE, clip=None):
     return rgb, rect
 
 
+def ink_pixels(rgb):
+    """Darkest channel below INK_LEVEL. Same mask as rgb.min(axis=2).
+
+    The length-3 reduction in numpy takes about a fifth of a second on a
+    full page at SCALE 4. Plane-wise cv2.min matches it and is much faster.
+    """
+    dark = cv2.min(rgb[:, :, 0], rgb[:, :, 1])
+    cv2.min(dark, rgb[:, :, 2], dst=dark)
+    return (dark < INK_LEVEL).astype(np.uint8)
+
+
+def too_small(px, scale):
+    """Size checks in looks_like_structure that do not need line segments."""
+    x0, y0, x1, y1 = px
+    wide = (x1 - x0) / scale
+    tall = (y1 - y0) / scale
+    if wide < 14 or tall < 12:
+        return True
+    return tall < 14 and wide / max(tall, 1e-6) > 4
+
+
 def page_ink(page, scale=SCALE, clip=None, drop_text=True, drop_rules=True, with_parts=False):
     """Ink mask with body text and long straight rules taken out.
 
@@ -37,7 +58,7 @@ def page_ink(page, scale=SCALE, clip=None, drop_text=True, drop_rules=True, with
     caller can tell what a frame touches and white it out of a crop.
     """
     rgb, rect = render(page, scale, clip)
-    raw = (rgb.min(axis=2) < INK_LEVEL).astype(np.uint8)
+    raw = ink_pixels(rgb)
     mask = raw.copy()
     if drop_text:
         # Body text, captions and headers are real text in a born-digital PDF.
@@ -172,6 +193,8 @@ def page_structures(page, scale=SCALE, gap_pt=GAP_PT, pad_pt=2.0):
     reach = int(round(TOUCH_PT * scale))
     out = []
     for group in groups:
+        if too_small(group["px"], scale):
+            continue
         f = group_features(mask, labels, group, scale)
         if not looks_like_structure(f):
             continue
@@ -229,6 +252,8 @@ def page_boxes(page, scale=SCALE, gap_pt=GAP_PT, with_features=False):
     groups, labels = ink_groups(mask, scale, gap_pt)
     boxes = []
     for group in groups:
+        if not with_features and too_small(group["px"], scale):
+            continue
         f = group_features(mask, labels, group, scale)
         keep = looks_like_structure(f)
         if with_features:
