@@ -151,6 +151,8 @@ let openFrame = null;
 let openHits = [];
 let drawMode = false;
 let drawStart = null;
+let shownSig = "";
+let watchGen = 0;
 
 function esc(text) {
   return String(text ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -417,13 +419,81 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
+function viewSig(view) {
+  let structures = 0;
+  for (const page of view.pages || []) structures += (page.structures || []).length;
+  return [view.id, view.status, view.reason, (view.pages || []).length, structures].join("|");
+}
+
+function paintStatus() {
+  const status = document.querySelector(".status");
+  if (!status) return false;
+  status.textContent = (job.name || "") + "　" + (job.reason || "");
+  status.className = job.status === "ready" ? "status" : "status bad";
+  return true;
+}
+
+function showPartial(view) {
+  if (!view || !view.id || !view.pages || !view.pages.length) return;
+  const sig = viewSig(view);
+  if (sig === shownSig) return;
+  const keep = job && job.id === view.id;
+  const page = keep ? lit : 0;
+  const prevLen = job && job.pages ? job.pages.length : 0;
+  const prevHere = keep && job.pages && job.pages[page] ? (job.pages[page].structures || []).length : -1;
+  shownSig = sig;
+  job = view;
+  lit = page < job.pages.length ? page : 0;
+  if (!keep) {
+    openFrame = null;
+    openHits = [];
+    drawMode = false;
+  }
+  const here = job.pages[lit] ? (job.pages[lit].structures || []).length : 0;
+  if (!keep || job.pages.length !== prevLen || here !== prevHere || !paintStatus()) result();
+  else paintStatus();
+}
+
+async function watch(request, name) {
+  const gen = ++watchGen;
+  const timer = setInterval(() => {
+    fetch("/api/view").then((response) => response.json()).then((cur) => {
+      if (gen !== watchGen) return;
+      showPartial(cur);
+    }).catch(() => {});
+  }, 250);
+  try {
+    const response = await request;
+    if (gen === watchGen) watchGen++;
+    clearInterval(timer);
+    await take(response, name);
+  } catch (error) {
+    if (gen === watchGen) watchGen++;
+    clearInterval(timer);
+    busy = false;
+    toast("这次没有完成。");
+    empty();
+  }
+}
+
 async function take(response, name) {
-  job = await response.json();
+  const next = await response.json();
+  const keep = job && next && job.id && job.id === next.id;
+  const page = keep ? lit : 0;
+  const frame = keep ? openFrame : null;
+  const hits = keep ? openHits : [];
+  job = next;
   busy = false;
   lit = 0;
   openFrame = null;
   openHits = [];
   drawMode = false;
+  if (keep && job.pages && page < job.pages.length) {
+    lit = page;
+    openFrame = frame;
+    openHits = hits;
+  }
+  shownSig = job && job.id ? viewSig(job) : "";
   if (!job.pages) job.pages = [];
   if (!job.pages.length) empty(job.reason || "没有结果。");
   else result();
@@ -435,14 +505,8 @@ async function upload(file) {
   busy = true;
   const preview = file.type.startsWith("image/") ? URL.createObjectURL(file) : "";
   working(file.name, preview);
-  try {
-    const response = await fetch("/api/open?name=" + encodeURIComponent(file.name), {method: "POST", body: file});
-    await take(response, file.name);
-  } catch (error) {
-    busy = false;
-    toast("这次没有完成。");
-    empty();
-  }
+  const request = fetch("/api/open?name=" + encodeURIComponent(file.name), {method: "POST", body: file});
+  await watch(request, file.name);
 }
 
 async function openPath(path) {
@@ -451,18 +515,12 @@ async function openPath(path) {
   const name = path.split(/[/\\]/).pop();
   busy = true;
   working(name, "");
-  try {
-    const response = await fetch("/api/open-path", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({path}),
-    });
-    await take(response, name);
-  } catch (error) {
-    busy = false;
-    toast("这次没有完成。");
-    empty();
-  }
+  const request = fetch("/api/open-path", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({path}),
+  });
+  await watch(request, name);
 }
 
 document.getElementById("open").addEventListener("click", async () => {
@@ -483,18 +541,12 @@ document.getElementById("snip").addEventListener("click", async () => {
   }
   busy = true;
   working(captured.name || "截图.png", captured.url);
-  try {
-    const response = await fetch("/api/recognize", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({id: captured.id}),
-    });
-    await take(response, captured.name || "截图.png");
-  } catch (error) {
-    busy = false;
-    toast("这次没有完成。");
-    empty();
-  }
+  const request = fetch("/api/recognize", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({id: captured.id}),
+  });
+  await watch(request, captured.name || "截图.png");
 });
 
 document.addEventListener("dragover", (event) => {

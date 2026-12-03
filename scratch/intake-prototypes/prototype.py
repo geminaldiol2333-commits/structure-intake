@@ -9,6 +9,7 @@ import json
 import math
 import os
 import shutil
+import threading
 import time
 import traceback
 
@@ -898,6 +899,9 @@ def patch_molscribe():
         vit.checkpoint_filter_fn = checkpoint_filter_fn
 
 
+_MOLNEXTR_LOAD = threading.Lock()
+
+
 class Models:
     def __init__(self):
         self.molscribe = None
@@ -930,6 +934,12 @@ class Models:
     def load_molnextr(self):
         if self.molnextr is not None:
             return
+        with _MOLNEXTR_LOAD:
+            if self.molnextr is not None:
+                return
+            self._load_molnextr()
+
+    def _load_molnextr(self):
         patch_molscribe()
         import torch
         from MolNexTR.model import molnextr
@@ -1221,16 +1231,15 @@ def molscribe_gate(pred):
 def image_ink_gate(path):
     image = Image.open(path).convert("RGB")
     image.thumbnail((900, 900))
-    pixels = list(image.getdata())
-    sat = 0
-    dark = 0
-    for red, green, blue in pixels:
-        if max(red, green, blue) - min(red, green, blue) > 36 and (red + green + blue) < 680:
-            sat += 1
-        gray = (red * 30 + green * 59 + blue * 11) // 100
-        if gray < 170:
-            dark += 1
-    total = max(len(pixels), 1)
+    arr = np.asarray(image)
+    red = arr[:, :, 0].astype(np.int32)
+    green = arr[:, :, 1].astype(np.int32)
+    blue = arr[:, :, 2].astype(np.int32)
+    span = np.maximum(np.maximum(red, green), blue) - np.minimum(np.minimum(red, green), blue)
+    sat = int(np.count_nonzero((span > 36) & (red + green + blue < 680)))
+    gray = (red * 30 + green * 59 + blue * 11) // 100
+    dark = int(np.count_nonzero(gray < 170))
+    total = max(int(red.size), 1)
     sat_f = sat / total
     dark_f = dark / total
     if sat_f > 0.2:
@@ -1903,13 +1912,13 @@ def clear_either_doubles(block):
     return "\n".join(lines) + ("\n" if block.endswith("\n") else "")
 
 
-def render_prediction(models, page_dir, index, pred):
+def render_prediction(models, page_dir, index, pred, draw=None):
     ok, why = molscribe_gate(pred)
     block = clear_either_doubles(pred.get("molfile") or "")
     if not block.strip():
         return {"ok": False, "reason": why or "没有 mol"}, False
     png = os.path.join(page_dir, f"s{index:02d}.png")
-    rendered = render_molblock(models, block, png)
+    rendered = (draw or render_molblock)(models, block, png)
     if not rendered.get("ok"):
         return {"ok": False, "reason": rendered.get("reason", "渲染失败")}, False
     smiles, smarts = derived_strings(rendered["mol"], pred.get("smiles") or "")
@@ -2213,7 +2222,7 @@ def square_model_transform(size=384):
     ])
 
 
-def image_via_predict(models, folder, sample_id, title, path, expect, note, predict):
+def image_via_predict(models, folder, sample_id, title, path, expect, note, predict, draw=None, runner=None):
     sample_dir = os.path.join(folder, sample_id)
     os.makedirs(sample_dir, exist_ok=True)
     source = os.path.join(sample_dir, "source" + os.path.splitext(path)[1].lower())
@@ -2223,34 +2232,40 @@ def image_via_predict(models, folder, sample_id, title, path, expect, note, pred
     if not ink_ok:
         return pack_sample(sample_id, title, "image", note, "rejected", ink_note,
                             [{"source": rel(source), "structures": []}], expect)
-    # MolNexTR's real-image eval pads to a square before resizing. Its inference
-    # transform skips that pad, so a 2.5:1 screenshot is stretched into a knot.
-    # Measured on the halichondrin screenshot: stretched input is disconnected
-    # fragments; this pad gives one 83-atom molecule, mean atom score 0.85.
-    # MolScribe was trained on the stretch, and the same pad still fails its gate.
-    letterbox = getattr(predict, "__func__", None) is models.predict_molnextr.__func__ and image_ratio(path) >= 2
-    model = None
-    saved = None
-    boxed = None
+
+    def go():
+        # MolNexTR's real-image eval pads to a square before resizing. Its inference
+        # transform skips that pad, so a 2.5:1 screenshot is stretched into a knot.
+        # Measured on the halichondrin screenshot: stretched input is disconnected
+        # fragments; this pad gives one 83-atom molecule, mean atom score 0.85.
+        # MolScribe was trained on the stretch, and the same pad still fails its gate.
+        wide = getattr(predict, "__func__", None) is models.predict_molnextr.__func__ and image_ratio(path) >= 2
+        model = None
+        saved = None
+        boxed = None
+        try:
+            if wide:
+                models.load_molnextr()
+                model = models.molnextr
+                saved = model.transform
+                model.transform = square_model_transform()
+                boxed = letterboxed_copy(path)
+                pred = predict(boxed)
+            else:
+                pred = predict(path)
+            return pred, wide
+        finally:
+            if model is not None:
+                model.transform = saved
+            if boxed and os.path.exists(boxed):
+                os.remove(boxed)
+
     try:
-        if letterbox:
-            models.load_molnextr()
-            model = models.molnextr
-            saved = model.transform
-            model.transform = square_model_transform()
-            boxed = letterboxed_copy(path)
-            pred = predict(boxed)
-        else:
-            pred = predict(path)
+        pred, letterbox = runner(go) if runner else go()
     except Exception as exc:
         return pack_sample(sample_id, title, "image", note, "rejected", f"识别失败：{exc}"[:180],
                             [{"source": rel(source), "structures": []}], expect)
-    finally:
-        if model is not None:
-            model.transform = saved
-        if boxed and os.path.exists(boxed):
-            os.remove(boxed)
-    packed, ok = render_prediction(models, sample_dir, 0, pred)
+    packed, ok = render_prediction(models, sample_dir, 0, pred, draw=draw)
     pages = [{"source": rel(source), "structures": [packed] if packed.get("mol") or packed.get("reason") else []}]
     if not ok:
         return pack_sample(sample_id, title, "image", note, "rejected", packed.get("reason") or "没有通过门槛",
