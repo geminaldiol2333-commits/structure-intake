@@ -951,6 +951,22 @@ class Models:
         )[0]
         return molnextr_as_molscribe(pred)
 
+    def predict_molnextr_batch(self, paths, batch_size=8):
+        if not paths:
+            return []
+        self.load_molnextr()
+        import cv2
+        images = []
+        for path in paths:
+            image = cv2.imread(path)
+            if image is None:
+                raise FileNotFoundError(path)
+            images.append(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+        preds = self.molnextr.predict_images(
+            images, return_atoms_bonds=True, return_confidence=True, batch_size=batch_size
+        )
+        return [molnextr_as_molscribe(pred) for pred in preds]
+
     def drawer_app(self):
         if self.drawer is None:
             import win32com.client
@@ -1118,12 +1134,12 @@ def cdx_bytes(doc):
     """
     try:
         data = doc.Objects.GetData("chemical/x-cdx", 0, 0, 0)
+        if data is None:
+            return b""
+        raw = data.encode("latin-1") if isinstance(data, str) else bytes(data)
+        return raw if raw.startswith(b"VjCD") else b""
     except Exception:
         return b""
-    if data is None:
-        return b""
-    raw = data.encode("latin-1") if isinstance(data, str) else bytes(data)
-    return raw if raw.startswith(b"VjCD") else b""
 
 
 def read_chemdraw_clip():
@@ -1213,6 +1229,14 @@ def molscribe_gate(pred):
         return False, "MolScribe 没有给出分子"
     if len(atoms) < 3 and not molfile.strip():
         return False, "原子太少，不像结构式"
+    if molfile.strip():
+        from rdkit import RDLogger
+        RDLogger.DisableLog("rdApp.*")
+        raw = Chem.MolFromMolBlock(molfile, sanitize=False)
+        if raw is not None:
+            largest = max((len(frag) for frag in Chem.GetMolFrags(raw)), default=0)
+            if raw.GetNumBonds() < 2 or largest < 3:
+                return False, "键太少，不像结构式"
     if confidence is not None and float(confidence) < 0.45:
         return False, f"置信度 {float(confidence):.2f}，低于 0.45"
     return True, ""
@@ -1782,22 +1806,23 @@ def collapse_stacked_atoms(atoms, bonds):
 
 def orient_wedges(atoms, bonds):
     """The wedge starts at the stereocenter. The other triangle of the edge matrix is only the reverse marker."""
-    chiral = [index for index, atom in enumerate(atoms) if "[C@" in (atom.get("atom_symbol") or "")]
+    chiral = {index for index, atom in enumerate(atoms) if "[C@" in (atom.get("atom_symbol") or "")}
     if not chiral:
         return bonds
-    for center in chiral:
-        for bond in bonds:
-            kind = bond.get("bond_type") or "single"
-            if kind not in ("solid wedge", "dashed wedge"):
-                continue
-            start, end = int(bond["endpoints"][0]), int(bond["endpoints"][1])
-            if center not in (start, end):
-                continue
-            if center == end:
-                kind = "dashed wedge" if kind == "solid wedge" else "solid wedge"
-                start, end = end, start
-            bond["bond_type"] = kind
-            bond["endpoints"] = (start, end)
+    for bond in bonds:
+        kind = bond.get("bond_type") or "single"
+        if kind not in ("solid wedge", "dashed wedge"):
+            continue
+        start, end = int(bond["endpoints"][0]), int(bond["endpoints"][1])
+        start_chiral = start in chiral
+        end_chiral = end in chiral
+        if start_chiral == end_chiral:
+            continue
+        if end_chiral:
+            kind = "dashed wedge" if kind == "solid wedge" else "solid wedge"
+            start, end = end, start
+        bond["bond_type"] = kind
+        bond["endpoints"] = (start, end)
     return bonds
 
 
@@ -1814,18 +1839,30 @@ def molblock_from_graph(atoms, bonds):
         mol.AddAtom(rd_atom_from_symbol(atom.get("atom_symbol")))
         x, y = atom.get("coords") or (0.0, 0.0)
         raw.append((float(x), float(y)))
-    nearest = []
-    for index, (x, y) in enumerate(raw):
-        best = None
-        for other, (ox, oy) in enumerate(raw):
-            if other == index:
-                continue
-            dist = math.hypot(x - ox, y - oy)
-            if best is None or dist < best:
-                best = dist
-        if best:
-            nearest.append(best)
-    median = sorted(nearest)[len(nearest) // 2] if nearest else 1.0
+    bonded_lengths = []
+    for bond in bonds:
+        ends = bond.get("endpoints") or (0, 0)
+        left, right = int(ends[0]), int(ends[1])
+        if 0 <= left < len(raw) and 0 <= right < len(raw) and left != right:
+            dist = math.hypot(raw[left][0] - raw[right][0], raw[left][1] - raw[right][1])
+            if dist > 1e-6:
+                bonded_lengths.append(dist)
+    if bonded_lengths:
+        bonded_lengths.sort()
+        median = bonded_lengths[len(bonded_lengths) // 2]
+    else:
+        nearest = []
+        for index, (x, y) in enumerate(raw):
+            best = None
+            for other, (ox, oy) in enumerate(raw):
+                if other == index:
+                    continue
+                dist = math.hypot(x - ox, y - oy)
+                if best is None or dist < best:
+                    best = dist
+            if best:
+                nearest.append(best)
+        median = sorted(nearest)[len(nearest) // 2] if nearest else 1.0
     scale = 1.5 / median if median > 1e-6 else 1.0
     # Model coordinates grow downward, with the picture. A molfile that is already
     # right-side up grows upward, and a second pass through this flip turns it over.
@@ -1859,7 +1896,13 @@ def molblock_from_graph(atoms, bonds):
         Chem.SanitizeMol(mol)
     except Exception:
         pass
-    return Chem.MolToMolBlock(mol)
+    try:
+        return Chem.MolToMolBlock(mol)
+    except Exception:
+        try:
+            return Chem.MolToMolBlock(mol, kekulize=False)
+        except Exception:
+            return ""
 
 
 def molnextr_as_molscribe(pred):
@@ -2228,7 +2271,7 @@ def image_via_predict(models, folder, sample_id, title, path, expect, note, pred
     # Measured on the halichondrin screenshot: stretched input is disconnected
     # fragments; this pad gives one 83-atom molecule, mean atom score 0.85.
     # MolScribe was trained on the stretch, and the same pad still fails its gate.
-    letterbox = getattr(predict, "__func__", None) is models.predict_molnextr.__func__ and image_ratio(path) >= 2
+    letterbox = getattr(predict, "__func__", None) is models.predict_molnextr.__func__ and image_ratio(path) >= 1.5
     model = None
     saved = None
     boxed = None
@@ -2251,6 +2294,8 @@ def image_via_predict(models, folder, sample_id, title, path, expect, note, pred
         if boxed and os.path.exists(boxed):
             os.remove(boxed)
     packed, ok = render_prediction(models, sample_dir, 0, pred)
+    if packed.get("ok") or packed.get("mol"):
+        packed["raw_mol"] = clear_either_doubles(pred.get("molfile") or "")
     pages = [{"source": rel(source), "structures": [packed] if packed.get("mol") or packed.get("reason") else []}]
     if not ok:
         return pack_sample(sample_id, title, "image", note, "rejected", packed.get("reason") or "没有通过门槛",

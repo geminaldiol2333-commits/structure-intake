@@ -80,8 +80,14 @@
     border-radius: 8px;
     overflow: hidden;
   }
+  .stage.zoomed {
+    display: block;
+    overflow: auto;
+  }
   .stage .sheet { height: 100%; width: auto; max-width: 100%; aspect-ratio: var(--aspect); }
+  .stage.zoomed .sheet { height: auto; width: max-content; max-width: none; margin: 0 auto; }
   .stage .sheet img { width: 100%; height: 100%; object-fit: fill; }
+  .stage.zoomed .sheet img { width: auto; height: auto; max-width: none; }
   .sheet { position: relative; margin: 0; }
   .sheet img { display: block; width: 100%; height: auto; background: white; }
   .frame { position: absolute; padding: 0; border: 1.5px solid rgba(36, 87, 214, 0.55); background: transparent; }
@@ -108,6 +114,7 @@
   .rubber { position: absolute; border: 2px dashed var(--accent); background: rgba(36, 87, 214, 0.08); pointer-events: none; }
   .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
   .panel-head h2 { margin: 0; }
+  .panel-tools { display: flex; align-items: center; gap: 6px; }
   button.small { padding: 3px 9px; font-size: 12px; }
   button.toggle.on { background: var(--accent); color: white; border-color: var(--accent); }
   .frame.on::after { background: #c2410c; }
@@ -118,6 +125,11 @@
   .card { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
   .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .meta { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .chip { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); background: #fff; color: var(--muted); }
+  .cand-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .cand-tab { font-size: 12px; padding: 4px 9px; border-radius: 3px; border: 1px solid var(--line); background: #fff; color: var(--ink); }
+  .cand-tab.on { border-color: var(--accent); color: var(--accent); background: #eff6ff; font-weight: 600; }
   .toast {
     position: fixed;
     bottom: 16px;
@@ -151,6 +163,8 @@ let openFrame = null;
 let openHits = [];
 let drawMode = false;
 let drawStart = null;
+let zoomed = false;
+let openCandidate = 0;
 
 function esc(text) {
   return String(text ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -214,9 +228,10 @@ function sourceHtml(page, pageIndex) {
   const sheet = sheetHtml(page, pageIndex);
   if (job.kind !== "pdf") return sheet;
   const pages = job.pages || [];
-  const stage = `<div class="stage">${sheet}</div>`;
+  const stage = `<div class="stage${zoomed ? " zoomed" : ""}">${sheet}</div>`;
   if (pages.length < 2) return stage;
-  return `${stage}<label class="pager"><span>第 ${page.page} 页</span><input type="range" min="0" max="${pages.length - 1}" value="${lit}" step="1" aria-label="文献页"><span>${lit + 1} / ${pages.length}</span></label>`;
+  const nBoxes = (page.frames || []).length;
+  return `${stage}<div class="pager"><button type="button" class="small" id="prev-page" ${lit <= 0 ? "disabled" : ""}>上一页</button><input type="range" min="0" max="${pages.length - 1}" value="${lit}" step="1" aria-label="文献页"><button type="button" class="small" id="next-page" ${lit >= pages.length - 1 ? "disabled" : ""}>下一页</button><span>第 ${page.page} / ${pages.length} 页 · ${nBoxes} 框</span></div>`;
 }
 
 function hitsAt(page, x, y) {
@@ -238,43 +253,85 @@ function result() {
     return;
   }
   const open = openFrame && openFrame.page === lit ? page.structures[page.frames[openFrame.frame].structure] : null;
-  const render = open && open.render
-    ? `<div class="render"><img src="${esc(open.render)}" alt="渲染"></div>`
-    : `<p class="hint">${open ? esc(open.reason || "这一框没有渲染。") : "点左边的识别框，展开对应的渲染。"}</p>`;
+  const cands = (open && open.candidates) || [];
+  if (openCandidate >= cands.length) openCandidate = 0;
+  const active = (cands.length && cands[openCandidate]) ? cands[openCandidate] : open;
+  const candTabs = cands.length > 1
+    ? `<div class="cand-tabs">${cands.map((cand, idx) => {
+        const tag = idx === 0 ? " · 推荐" : "";
+        const eng = cand.label || cand.engine || "";
+        return `<button type="button" class="cand-tab${idx === openCandidate ? " on" : ""}" data-cand="${idx}">候选 ${idx + 1}${tag}${eng ? " (" + esc(eng) + ")" : ""}</button>`;
+      }).join("")}</div>`
+    : "";
+  const badges = open
+    ? [
+        ...((open.complexity || []).map((t) => `<span class="chip">${esc(t)}</span>`)),
+        ...(open.agreement ? [`<span class="chip">${esc(open.agreement)}</span>`] : []),
+      ].join("")
+    : "";
+  const badgeRow = badges ? `<div class="chips">${badges}</div>` : "";
+  const render = active && active.render
+    ? `${badgeRow}${candTabs}<div class="render"><img src="${esc(active.render)}" alt="渲染"></div>`
+    : `${badgeRow}${candTabs}<p class="hint">${active ? esc(active.reason || "这一框没有渲染。") : "点左边的识别框，展开对应的渲染。"}</p>`;
   const overlap = openHits.length > 1 ? `<p class="hint">这里叠着 ${openHits.length} 个框。再点一次，换成下一个。</p>` : "";
-  const card = open ? cardHtml(open, lit, page.frames[openFrame.frame].structure) : `<p class="hint">选中一个框之后，这里可以复制。</p>`;
+  const card = active ? cardHtml(active, lit, page.frames[openFrame.frame].structure, openFrame.frame, openCandidate, !!(open && open.pending)) : `<p class="hint">选中一个框之后，这里可以复制。</p>`;
   const tone = job.status === "ready" ? "status" : "status bad";
+  const zoomBtn = job.kind === "pdf" ? `<button type="button" class="small toggle${zoomed ? " on" : ""}" id="zoom" aria-pressed="${zoomed}">${zoomed ? "适应" : "放大"}</button>` : "";
   document.getElementById("main").innerHTML = `
     <p class="${tone}">${esc(job.name || "")}　${esc(job.reason || "")}</p>
     <div class="columns${open ? " open" : ""}">
-      <section class="panel"><div class="panel-head"><h2>来源</h2><button type="button" class="small toggle${drawMode ? " on" : ""}" id="draw" aria-pressed="${drawMode}">框选</button></div>${drawMode ? `<p class="hint">在页面上拖出一个框，松开后识别这一块。框住一个已有的框，会替换它。按 Esc 退出。</p>` : ""}${sourceHtml(page, lit)}</section>
+      <section class="panel"><div class="panel-head"><h2>来源</h2><div class="panel-tools">${zoomBtn}<button type="button" class="small toggle${drawMode ? " on" : ""}" id="draw" aria-pressed="${drawMode}">框选</button></div></div>${drawMode ? `<p class="hint">在页面上拖出一个框，松开后识别这一块。框住一个已有的框，会替换它。按 Esc 退出。</p>` : ""}${sourceHtml(page, lit)}</section>
       <section class="panel"><h2>渲染</h2>${overlap}${render}</section>
       <section class="panel"><h2>结果</h2>${card}</section>
     </div>`;
   bindResult();
 }
 
-function cardHtml(structure, pageIndex, structureIndex) {
+function cardHtml(structure, pageIndex, structureIndex, frameIndex, candIdx, isPending) {
   const conf = structure.confidence == null ? "" : `置信度 ${Number(structure.confidence).toFixed(2)}`;
   const disabled = structure.ok && structure.mol ? "" : "disabled";
+  const pendingBtn = isPending
+    ? `<button type="button" class="primary force-rec" data-page="${pageIndex}" data-frame="${frameIndex}">直接识别此框</button>`
+    : "";
+  const deepBtn = `<button type="button" id="deep-rec" data-page="${pageIndex}" data-frame="${frameIndex}">深度多模型求解</button>`;
   return `
     <p class="meta">原子 ${structure.n_atoms || 0}${conf ? " · " + conf : ""}</p>
     <p class="meta">${esc(structure.reason || "")}</p>
     <div class="actions">
-      <button type="button" class="primary copy" data-kind="mol" data-page="${pageIndex}" data-structure="${structureIndex}" ${disabled}>复制 MOL</button>
-      <button type="button" class="copy" data-kind="smiles" data-page="${pageIndex}" data-structure="${structureIndex}" ${structure.smiles ? "" : "disabled"}>复制 SMILES</button>
-      <button type="button" class="copy" data-page="${pageIndex}" data-structure="${structureIndex}" data-kind="smarts" ${structure.smarts ? "" : "disabled"}>复制 SMARTS</button>
+      ${pendingBtn}
+      ${deepBtn}
+      <button type="button" class="primary copy" data-kind="mol" data-page="${pageIndex}" data-structure="${structureIndex}" data-candidate="${candIdx}" ${disabled}>复制 MOL</button>
+      <button type="button" class="copy" data-kind="smiles" data-page="${pageIndex}" data-structure="${structureIndex}" data-candidate="${candIdx}" ${structure.smiles ? "" : "disabled"}>复制 SMILES</button>
+      <button type="button" class="copy" data-page="${pageIndex}" data-structure="${structureIndex}" data-candidate="${candIdx}" data-kind="smarts" ${structure.smarts ? "" : "disabled"}>复制 SMARTS</button>
       <button type="button" class="edit" disabled>人工编辑</button>
     </div>`;
+}
+
+function goToPage(nextIndex) {
+  const pages = (job && job.pages) || [];
+  if (!pages.length) return;
+  const clamped = Math.max(0, Math.min(pages.length - 1, nextIndex));
+  if (clamped === lit) return;
+  lit = clamped;
+  openFrame = null;
+  openHits = [];
+  openCandidate = 0;
+  result();
 }
 
 function bindResult() {
   const range = document.querySelector(".pager input");
   if (range) {
-    range.addEventListener("input", () => {
-      lit = Number(range.value);
-      openFrame = null;
-      openHits = [];
+    range.addEventListener("input", () => goToPage(Number(range.value)));
+  }
+  const prev = document.getElementById("prev-page");
+  if (prev) prev.addEventListener("click", () => goToPage(lit - 1));
+  const next = document.getElementById("next-page");
+  if (next) next.addEventListener("click", () => goToPage(lit + 1));
+  const zoom = document.getElementById("zoom");
+  if (zoom) {
+    zoom.addEventListener("click", () => {
+      zoomed = !zoomed;
       result();
     });
   }
@@ -285,6 +342,16 @@ function bindResult() {
       result();
     });
   }
+  document.querySelectorAll(".force-rec").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (busy) { toast("等这一份识别完。"); return; }
+      const pIdx = Number(button.dataset.page);
+      const fIdx = Number(button.dataset.frame);
+      const frame = job && job.pages && job.pages[pIdx] && job.pages[pIdx].frames[fIdx];
+      if (!frame) return;
+      await recognizeDrawn(pIdx, frame.box);
+    });
+  });
   document.querySelectorAll(".sheet").forEach((sheet) => bindDrawing(sheet));
   document.querySelectorAll(".sheet").forEach((sheet) => {
     sheet.addEventListener("click", (event) => {
@@ -315,9 +382,22 @@ function bindResult() {
         openFrame = {page: pageIndex, frame: hits[0]};
         openHits = hits;
       }
+      openCandidate = 0;
       result();
     });
   });
+  document.querySelectorAll(".cand-tab").forEach((button) => {
+    button.addEventListener("click", () => {
+      openCandidate = Number(button.dataset.cand || 0);
+      result();
+    });
+  });
+  const deepBtn = document.getElementById("deep-rec");
+  if (deepBtn) {
+    deepBtn.addEventListener("click", () => {
+      deepRecognize(Number(deepBtn.dataset.page), Number(deepBtn.dataset.frame));
+    });
+  }
   document.querySelectorAll(".copy").forEach((button) => {
     button.addEventListener("click", async () => {
       const response = await fetch("/api/copy", {
@@ -327,6 +407,7 @@ function bindResult() {
           page: Number(button.dataset.page),
           structure: Number(button.dataset.structure),
           kind: button.dataset.kind,
+          candidate: Number(button.dataset.candidate || 0),
         }),
       });
       const payload = await response.json();
@@ -397,6 +478,7 @@ async function recognizeDrawn(pageIndex, box) {
       lit = job.focus.page;
       openFrame = {page: job.focus.page, frame: job.focus.frame};
       openHits = [job.focus.frame];
+      openCandidate = 0;
     }
     drawMode = false;
     result();
@@ -414,16 +496,55 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && drawMode && job) {
     drawMode = false;
     result();
+    return;
+  }
+  if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && job && job.kind === "pdf" && !busy && !drawMode) {
+    const tag = (event.target && event.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    goToPage(lit + (event.key === "ArrowRight" ? 1 : -1));
   }
 });
+
+async function deepRecognize(pageIndex, frameIndex) {
+  if (busy) return;
+  busy = true;
+  toast("正在调用多模型（含 DECIMER/COMO/TTA）深度求解……");
+  try {
+    const response = await fetch("/api/deep-recognize", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({page: pageIndex, frame: frameIndex}),
+    });
+    const payload = await response.json();
+    if (!payload.ok) {
+      toast(payload.message || "深度求解失败。");
+      return;
+    }
+    job = payload.view;
+    if (job.focus) {
+      lit = job.focus.page;
+      openFrame = {page: job.focus.page, frame: job.focus.frame};
+      openHits = [job.focus.frame];
+      openCandidate = 0;
+    }
+    result();
+    toast("深度多模型求解完成。");
+  } catch (err) {
+    toast("深度求解失败。");
+  } finally {
+    busy = false;
+  }
+}
 
 async function take(response, name) {
   job = await response.json();
   busy = false;
-  lit = 0;
+  lit = Number.isInteger(job.initial_page) ? job.initial_page : 0;
   openFrame = null;
   openHits = [];
+  openCandidate = 0;
   drawMode = false;
+  zoomed = false;
   if (!job.pages) job.pages = [];
   if (!job.pages.length) empty(job.reason || "没有结果。");
   else result();

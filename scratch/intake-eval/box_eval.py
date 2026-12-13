@@ -56,7 +56,7 @@ def score_page(pred, gt, ignore):
             continue
         if any(area(g) and inter(p, g) / area(g) >= 0.5 for g in gt):
             continue
-        covered = []
+        covered = [g for g in gt if area(g) and inter(p, g) / area(g) >= 0.5]
         if len(covered) >= 2:
             merged += 1
             continue

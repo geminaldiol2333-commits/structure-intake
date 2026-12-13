@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 import cv2
 import fitz
@@ -20,7 +21,14 @@ GAP_PT = 3.0         # ink closer than this is one group
 INK_LEVEL = 200      # a pixel is ink when its darkest channel is below this
 
 
-LONG_RULE_PT = 40.0  # straight ink runs longer than this are frames, rules, brackets or arrow shafts
+LONG_RULE_PT = 40.0       # solid straight ink runs longer than this are frames, rules, brackets or arrow shafts
+LONG_DASH_RULE_PT = 95.0  # long dashed panel dividers (bridged before opening)
+
+_SUBLABEL_RE = re.compile(
+    r"^(H[234]?|[+-]|[•·]|O|N|S|P|C|B|F|Cl|Br|I|R'?|Ar|X|"
+    r"Me|Et|Pr|iPr|Bu|tBu|nBu|Ph|Bn|Bz|Ac|Ts|Ms|Tf|Boc|Cbz|Fmoc|"
+    r"TBS|TIPS|TES|TMS|MOM|PMB|SEM|THP|OH|NH|NH2|SH|CO2H|CO2Me|CO2Et|OAc|OMe|OEt)$"
+)
 
 
 def render(page, scale=SCALE, clip=None):
@@ -39,39 +47,69 @@ def page_ink(page, scale=SCALE, clip=None, drop_text=True, drop_rules=True, with
     rgb, rect = render(page, scale, clip)
     raw = (rgb.min(axis=2) < INK_LEVEL).astype(np.uint8)
     mask = raw.copy()
+    dropped_text = np.zeros_like(mask)
     if drop_text:
         # Body text, captions and headers are real text in a born-digital PDF.
         # Atom labels inside a drawing are usually glyph outlines or part of an
-        # embedded picture. A real-text word within 2 pt of ink that is not
-        # text is a label of that drawing and stays.
+        # embedded picture. A real-text word within 2.2 pt of ink that is not
+        # text is a label of that drawing and stays; Pass 2 also keeps short
+        # stacked chemical sub-labels (e.g. H above N in NH) within 2 pt of kept labels.
         boxes = []
         for x0, y0, x1, y1, word, *_ in page.get_text("words", clip=rect):
             a = max(int((x0 - rect.x0) * scale) - 1, 0)
             b = max(int((y0 - rect.y0) * scale) - 1, 0)
             c = max(int(math.ceil((x1 - rect.x0) * scale)) + 1, 0)
             d = max(int(math.ceil((y1 - rect.y0) * scale)) + 1, 0)
-            boxes.append((a, b, c, d))
+            boxes.append((a, b, c, d, word.strip()))
         text = np.zeros_like(mask)
-        for a, b, c, d in boxes:
+        for a, b, c, d, _word in boxes:
             text[b:d, a:c] = 1
         drawing = mask & (1 - text)
-        near = int(2 * scale)
-        for a, b, c, d in boxes:
+        near = int(round(2.2 * scale))
+        kept_text = np.zeros_like(mask)
+        dropped = []
+        for a, b, c, d, word in boxes:
             around = drawing[max(b - near, 0):d + near, max(a - near, 0):c + near]
             if around.any():
-                continue
+                kept_text[b:d, a:c] = mask[b:d, a:c]
+            else:
+                dropped.append((a, b, c, d, word))
+        sub_near = int(round(2.0 * scale))
+        for a, b, c, d, word in dropped:
+            if word and _SUBLABEL_RE.match(word):
+                around = kept_text[max(b - sub_near, 0):d + sub_near, max(a - sub_near, 0):c + sub_near]
+                if around.any():
+                    continue
+            dropped_text[b:d, a:c] = mask[b:d, a:c]
             mask[b:d, a:c] = 0
+    external_rules = np.zeros_like(mask)
     if drop_rules:
-        n = int(LONG_RULE_PT * scale)
-        bridge = int(3 * scale)
-        horiz = cv2.dilate(mask, np.ones((1, bridge), np.uint8))
-        horiz = cv2.morphologyEx(horiz, cv2.MORPH_OPEN, np.ones((1, n), np.uint8))
-        vert = cv2.dilate(mask, np.ones((bridge, 1), np.uint8))
-        vert = cv2.morphologyEx(vert, cv2.MORPH_OPEN, np.ones((n, 1), np.uint8))
-        rules = cv2.dilate(horiz | vert, np.ones((3, 3), np.uint8))
+        n_solid = int(LONG_RULE_PT * scale)
+        bridge_solid = max(1, int(round(0.5 * scale)))
+        horiz = cv2.dilate(mask, np.ones((1, bridge_solid), np.uint8))
+        horiz = cv2.morphologyEx(horiz, cv2.MORPH_OPEN, np.ones((1, n_solid), np.uint8))
+        vert = cv2.dilate(mask, np.ones((bridge_solid, 1), np.uint8))
+        vert = cv2.morphologyEx(vert, cv2.MORPH_OPEN, np.ones((n_solid, 1), np.uint8))
+
+        bridge_dash = int(round(3.0 * scale))
+        max_thick = int(round(1.8 * scale)) + 1
+        thick_v = cv2.dilate(cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((max_thick, 1), np.uint8)), np.ones((3, 3), np.uint8))
+        thick_h = cv2.dilate(cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, max_thick), np.uint8)), np.ones((3, 3), np.uint8))
+        h_dash = cv2.dilate(mask, np.ones((1, bridge_dash), np.uint8))
+        h_dash = cv2.morphologyEx(h_dash, cv2.MORPH_OPEN, np.ones((1, n_solid), np.uint8)) & (1 - thick_v)
+        v_dash = cv2.dilate(mask, np.ones((bridge_dash, 1), np.uint8))
+        v_dash = cv2.morphologyEx(v_dash, cv2.MORPH_OPEN, np.ones((n_solid, 1), np.uint8)) & (1 - thick_h)
+
+        n_long_dash = int(LONG_DASH_RULE_PT * scale)
+        h_long_dash = cv2.morphologyEx(cv2.dilate(mask, np.ones((1, bridge_dash), np.uint8)), cv2.MORPH_OPEN, np.ones((1, n_long_dash), np.uint8)) & (1 - thick_v)
+        v_long_dash = cv2.morphologyEx(cv2.dilate(mask, np.ones((bridge_dash, 1), np.uint8)), cv2.MORPH_OPEN, np.ones((n_long_dash, 1), np.uint8)) & (1 - thick_h)
+
+        # Only solid rules, panel-scale dashed dividers (>=95 pt) and dropped text flag a box as touching external ink.
+        external_rules = cv2.dilate(horiz | vert | h_long_dash | v_long_dash, np.ones((3, 3), np.uint8)) & mask
+        rules = cv2.dilate(horiz | vert | h_dash | v_dash, np.ones((3, 3), np.uint8))
         mask = mask & (1 - rules)
     if with_parts:
-        return mask, rect, rgb, raw & (1 - mask)
+        return mask, rect, rgb, (dropped_text | external_rules)
     return mask, rect
 
 
@@ -141,7 +179,8 @@ def looks_like_structure(f):
         return False          # a cross mark or a stray glyph
     if f["n_slant"] / max(f["n_long"], 1) < 0.15:
         return False          # a block of text: many strokes, few of them slanted
-    if f["n_long"] / max(f["w"] * f["h"], 1e-6) < 0.007:
+    min_area_ratio = 0.0058 if (f["n_slant"] >= 5.0 and f["density"] <= 0.16) else 0.007
+    if f["n_long"] / max(f["w"] * f["h"], 1e-6) < min_area_ratio:
         return False          # a chart or a sketch: big, with few strokes for its area
     return f["density"] <= 0.3
 

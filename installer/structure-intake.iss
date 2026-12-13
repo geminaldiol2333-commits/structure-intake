@@ -35,6 +35,7 @@ Name: "contextmenu"; Description: "右键菜单：用结构式提取打开 PDF �
 [Files]
 Source: "..\scratch\intake-v0.1\app.py"; DestDir: "{app}\scratch\intake-v0.1"
 Source: "..\scratch\intake-v0.1\boxes.py"; DestDir: "{app}\scratch\intake-v0.1"
+Source: "..\scratch\intake-v0.1\consensus.py"; DestDir: "{app}\scratch\intake-v0.1"
 Source: "..\scratch\intake-v0.1\index.html"; DestDir: "{app}\scratch\intake-v0.1"
 Source: "..\scratch\intake-v0.1\打开.vbs"; DestDir: "{app}\scratch\intake-v0.1"
 Source: "..\scratch\intake-prototypes\prototype.py"; DestDir: "{app}\scratch\intake-prototypes"
