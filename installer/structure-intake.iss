@@ -1,7 +1,7 @@
 ﻿; 结构式提取 — per-user installer. Optional desktop, Start menu, and file context menu.
 
 #define AppName "结构式提取"
-#define AppVersion "0.1.0"
+#define AppVersion "0.2.0"
 #define AppExe "打开.vbs"
 
 [Setup]
