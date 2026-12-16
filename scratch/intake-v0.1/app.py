@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 PROTO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "intake-prototypes")
 sys.path.insert(0, PROTO)
 
+import fitz  # noqa: E402
 import prototype as page  # noqa: E402
 from PIL import Image  # noqa: E402
 
@@ -192,17 +193,12 @@ def clip_of(packed):
     return os.path.normpath(os.path.join(page.ROOT, rel))
 
 
-def blank_page_png(pdf_path, folder):
-    import fitz
-    os.makedirs(folder, exist_ok=True)
-    dest = os.path.join(folder, "source.png")
-    doc = fitz.open(pdf_path)
-    try:
-        pix = doc[0].get_pixmap(matrix=fitz.Matrix(1.15, 1.15), alpha=False)
-        pix.save(dest)
-        return dest, pix.width, pix.height, doc[0].number + 1
-    finally:
-        doc.close()
+def save_preview(pg, dest, scale):
+    """Same pixels as render_page_preview with no boxes, without opening the PDF again."""
+    pix = pg.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    image.save(dest)
+    return pix.width, pix.height
 
 
 SIDE_NAMES = {"left": "左边", "right": "右边", "top": "上边", "bottom": "下边", "inside": "框内"}
@@ -445,7 +441,6 @@ def frame_px(box, scale):
 
 
 def read_pdf(pdf_path, folder, job_id):
-    import fitz
     page.ensure_dirs()
     pages = []
     clips = {}
@@ -454,7 +449,10 @@ def read_pdf(pdf_path, folder, job_id):
     try:
         found_by_page = [inkboxes.page_structures(pg, pad_pt=CROP_PAD_PT) for pg in doc]
         if not any(found_by_page):
-            dest, width, height, number = blank_page_png(pdf_path, os.path.join(folder, "p1"))
+            page_dir = os.path.join(folder, "p1")
+            os.makedirs(page_dir, exist_ok=True)
+            width, height = save_preview(doc[0], os.path.join(page_dir, "source.png"), PREVIEW_SCALE)
+            number = doc[0].number + 1
             pages = [{
                 "page": number,
                 "source": f"/jobs/{job_id}/p1/source.png",
@@ -471,9 +469,7 @@ def read_pdf(pdf_path, folder, job_id):
             page_dir = os.path.join(folder, f"p{number}")
             os.makedirs(page_dir, exist_ok=True)
             source = os.path.join(page_dir, "source.png")
-            page.render_page_preview(pdf_path, number - 1, [], source, scale=PREVIEW_SCALE)
-            with Image.open(source) as image:
-                width, height = image.size
+            width, height = save_preview(pg, source, PREVIEW_SCALE)
             scale = width / pg.rect.width
             frames = []
             structures = []
@@ -621,7 +617,6 @@ def refresh_status(view):
 
 def recognize_box(page_index, box):
     """Recognize a box the user drew on the source preview (preview pixels)."""
-    import fitz
     view = JOB.get("view")
     if not view:
         raise ValueError("先打开一份文件。")
@@ -688,7 +683,6 @@ def recognize_box(page_index, box):
 
 def deep_recognize_frame(page_index, frame_index):
     """Run escalated 4-engine consensus (including DECIMER + COMO + TTA) on one frame."""
-    import fitz
     view = JOB.get("view")
     if not view:
         raise ValueError("先打开一份文件。")

@@ -1245,16 +1245,15 @@ def molscribe_gate(pred):
 def image_ink_gate(path):
     image = Image.open(path).convert("RGB")
     image.thumbnail((900, 900))
-    pixels = list(image.getdata())
-    sat = 0
-    dark = 0
-    for red, green, blue in pixels:
-        if max(red, green, blue) - min(red, green, blue) > 36 and (red + green + blue) < 680:
-            sat += 1
-        gray = (red * 30 + green * 59 + blue * 11) // 100
-        if gray < 170:
-            dark += 1
-    total = max(len(pixels), 1)
+    arr = np.asarray(image)
+    red = arr[:, :, 0].astype(np.int32)
+    green = arr[:, :, 1].astype(np.int32)
+    blue = arr[:, :, 2].astype(np.int32)
+    span = np.maximum(np.maximum(red, green), blue) - np.minimum(np.minimum(red, green), blue)
+    sat = int(np.count_nonzero((span > 36) & (red + green + blue < 680)))
+    gray = (red * 30 + green * 59 + blue * 11) // 100
+    dark = int(np.count_nonzero(gray < 170))
+    total = max(int(red.size), 1)
     sat_f = sat / total
     dark_f = dark / total
     if sat_f > 0.2:
