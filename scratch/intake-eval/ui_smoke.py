@@ -65,6 +65,21 @@ def main():
             page.locator(".frame").first.click()
             page.wait_for_selector(".panel .render img, .panel .hint")
             page.screenshot(path=os.path.join(args.out, "2-frame-open.png"))
+            rxn_count = page.locator("[data-open-rxn]").count()
+            diff_svg_count = page.locator("svg.diff-svg").count()
+            print("reaction pills on page:", rxn_count, "diff svg active:", diff_svg_count)
+            if page.locator("[data-cmp='overlay']").count():
+                page.locator("[data-cmp='overlay']").click()
+                page.wait_for_selector("#ov-slider")
+                page.screenshot(path=os.path.join(args.out, "2b-overlay.png"))
+                page.locator("[data-cmp='render']").click()
+            if rxn_count > 0:
+                page.locator("[data-open-rxn]").first.click()
+                page.wait_for_function("!busy && !rxnLoading", timeout=120000)
+                page.screenshot(path=os.path.join(args.out, "2c-reaction.png"))
+                page.locator("#mode-single").click()
+                page.locator(".frame").first.click()
+                page.wait_for_selector(".panel .render img, .panel .hint")
             # draw around frame 1 with a margin: it should replace that frame
             page.click("#draw")
             box = page.locator(".frame").first.bounding_box()

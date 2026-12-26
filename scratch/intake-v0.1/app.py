@@ -28,6 +28,9 @@ from PIL import Image  # noqa: E402
 
 import boxes as inkboxes  # noqa: E402
 import consensus  # noqa: E402
+import detector  # noqa: E402
+import diff_highlight  # noqa: E402
+import scheme  # noqa: E402
 
 APP = os.path.dirname(os.path.abspath(__file__))
 JOBS = os.path.join(APP, "jobs")
@@ -38,7 +41,10 @@ ALLOWED = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".
 LOCK = threading.Lock()
 LAUNCH_FILE = ""
 MODELS = None
-JOB = {"id": "", "clips": {}, "crops": {}, "view": None, "folder": "", "source": "", "kind": "", "serial": {}}
+JOB = {
+    "id": "", "clips": {}, "cdxmls": {}, "rxn_clips": {}, "crops": {},
+    "view": None, "folder": "", "source": "", "kind": "", "serial": {},
+}
 PREVIEW_SCALE = 1.15   # preview pixels per PDF point
 CROP_PAD_PT = 2.0      # white margin around an ink-tight box before cropping
 CROP_PAD_PX = 6        # the same margin for a picture
@@ -315,8 +321,8 @@ def review_notes(block, smiles=""):
     return notes
 
 
-def _render_candidate(pred, page_dir, index, cand_idx, url, notes):
-    """Render one candidate (2D-graph molfile or SMILES-only) in ChemDraw and return (dict, clip_path, ok)."""
+def _render_candidate(pred, page_dir, index, cand_idx, url, notes, crop_url=""):
+    """Render one candidate (2D-graph molfile or SMILES-only) in ChemDraw and return (dict, clip_path, cdxml, ok)."""
     suffix = "" if cand_idx == 0 else f"_c{cand_idx}"
     stem = f"s{index:02d}{suffix}"
     png = os.path.join(page_dir, stem + ".png")
@@ -324,15 +330,15 @@ def _render_candidate(pred, page_dir, index, cand_idx, url, notes):
         smi = (pred.get("smiles") or "").strip()
         rendered = page.render_smiles(models(), smi, png) if smi else {"ok": False, "reason": "没有有效 SMILES"}
         if not rendered.get("ok"):
-            return failed_structure(rendered.get("reason") or "渲染失败"), "", False
+            return failed_structure(rendered.get("reason") or "渲染失败"), "", "", False
         smiles, smarts = page.derived_strings(rendered["mol"], smi)
     else:
         block = page.clear_either_doubles(pred.get("molfile") or "")
         if not block.strip():
-            return failed_structure("没有 mol"), "", False
+            return failed_structure("没有 mol"), "", "", False
         rendered = page.render_molblock(models(), block, png)
         if not rendered.get("ok"):
-            return failed_structure(rendered.get("reason") or "渲染失败"), "", False
+            return failed_structure(rendered.get("reason") or "渲染失败"), "", "", False
         smiles, smarts = page.derived_strings(rendered["mol"], pred.get("smiles") or "")
 
     os.makedirs(page_dir, exist_ok=True)
@@ -347,6 +353,10 @@ def _render_candidate(pred, page_dir, index, cand_idx, url, notes):
         handle.write(smiles)
     with open(smarts_path, "w", encoding="utf-8") as handle:
         handle.write(smarts)
+    cdxml_text = rendered.get("cdxml") or ""
+    if cdxml_text:
+        with open(os.path.join(page_dir, stem + ".cdxml"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(cdxml_text)
     clip_out = ""
     if rendered.get("clip"):
         os.makedirs(os.path.dirname(clip_path), exist_ok=True)
@@ -354,9 +364,13 @@ def _render_candidate(pred, page_dir, index, cand_idx, url, notes):
             handle.write(rendered["clip"])
         clip_out = clip_path
 
+    layout = diff_highlight.extract_cdxml_layout(cdxml_text, png) if cdxml_text else {}
+    issues = diff_highlight.locate_review_issues(rendered["mol"], smiles)
+
     conf = pred.get("confidence")
     out = {
         "render": url if os.path.isfile(png) else "",
+        "crop_url": crop_url or "",
         "mol": rendered["mol"],
         "smiles": smiles,
         "smarts": smarts,
@@ -367,13 +381,15 @@ def _render_candidate(pred, page_dir, index, cand_idx, url, notes):
         "engine": pred.get("engine") or "molnextr",
         "pending": False,
         "review": list(notes or []),
+        "layout": layout,
+        "issues": issues,
     }
     if out["review"]:
         out["reason"] = "需复核：" + "；".join(out["review"]) + "。"
-    return out, clip_out, True
+    return out, clip_out, cdxml_text, True
 
 
-def recognize_from_pred(crop, pred, page_dir, index, url, include_decimer=False, force_escalate=False):
+def recognize_from_pred(crop, pred, page_dir, index, url, include_decimer=False, force_escalate=False, crop_url=""):
     """Evaluate a prediction, escalate complex/flagged crops via multi-engine consensus, and render Top-3."""
     res = consensus.solve_complex(
         crop, pred, models(), review_notes, page.molscribe_gate, predict_files,
@@ -386,44 +402,59 @@ def recognize_from_pred(crop, pred, page_dir, index, url, include_decimer=False,
         if not gate_ok:
             return failed_structure(why), "", False
         notes = review_notes(raw_mol, pred.get("smiles") or "")
-        out, clip, ok = _render_candidate(pred, page_dir, index, 0, url, notes)
+        out, clip, cdxml, ok = _render_candidate(pred, page_dir, index, 0, url, notes, crop_url=crop_url)
         out["complexity"] = res["complexity"]["tags"]
         out["agreement"] = ""
         out["candidates"] = []
+        out["selected_candidate"] = 0
+        out["diff"] = {"mode": "single", "summary": "", "atoms": [], "bonds": []}
+        out["_cdxmls"] = {0: cdxml} if cdxml else {}
         return out, clip, ok
 
     rendered_cands = []
     extra_clips = {}
+    extra_cdxmls = {}
     base_url = url[:-4] if url.endswith(".png") else url
     for k, cand in enumerate(raw_cands[:3]):
         c_url = url if k == 0 else f"{base_url}_c{k}.png"
-        c_out, c_clip, c_ok = _render_candidate(cand["pred"], page_dir, index, k, c_url, cand.get("notes") or [])
+        c_out, c_clip, c_cdxml, c_ok = _render_candidate(
+            cand["pred"], page_dir, index, k, c_url, cand.get("notes") or [], crop_url=crop_url,
+        )
         if not c_ok:
             continue
         c_out["label"] = cand.get("label") or c_out["engine"]
         c_out["support_families"] = cand.get("support_families") or []
         c_out["candidate_index"] = len(rendered_cands)
         extra_clips[len(rendered_cands)] = c_clip
+        if c_cdxml:
+            extra_cdxmls[len(rendered_cands)] = c_cdxml
         rendered_cands.append(c_out)
 
     if not rendered_cands:
         return failed_structure("候选结构渲染失败"), "", False
 
+    diff_highlight.annotate_candidate_diffs(rendered_cands)
+
     main_out = dict(rendered_cands[0])
     main_out["complexity"] = res["complexity"]["tags"]
     main_out["agreement"] = res.get("agreement") or ""
     main_out["candidates"] = rendered_cands if len(rendered_cands) > 1 else []
+    main_out["selected_candidate"] = 0
     main_out["_clips"] = extra_clips
+    main_out["_cdxmls"] = extra_cdxmls
     return main_out, extra_clips.get(0, ""), True
 
 
-def recognize_crop(crop, page_dir, index, url, include_decimer=False, force_escalate=False):
+def recognize_crop(crop, page_dir, index, url, include_decimer=False, force_escalate=False, crop_url=""):
     """MolNexTR on one crop, optional multi-engine consensus, then ChemDraw render."""
     try:
         pred = predict_file(crop)
     except Exception as exc:
         return failed_structure(str(exc)[:160]), "", False
-    return recognize_from_pred(crop, pred, page_dir, index, url, include_decimer=include_decimer, force_escalate=force_escalate)
+    return recognize_from_pred(
+        crop, pred, page_dir, index, url,
+        include_decimer=include_decimer, force_escalate=force_escalate, crop_url=crop_url,
+    )
 
 
 def pdf_structure(found, number, page_dir, job_id):
@@ -444,10 +475,13 @@ def read_pdf(pdf_path, folder, job_id):
     page.ensure_dirs()
     pages = []
     clips = {}
+    cdxmls = {}
+    rxn_clips = {}
     crops = {}
     doc = fitz.open(pdf_path)
     try:
-        found_by_page = [inkboxes.page_structures(pg, pad_pt=CROP_PAD_PT) for pg in doc]
+        page_infos = [detector.classify_pdf_page(pg) for pg in doc]
+        found_by_page = [inkboxes.page_structures(pg, pad_pt=CROP_PAD_PT, mode="auto") for pg in doc]
         if not any(found_by_page):
             page_dir = os.path.join(folder, "p1")
             os.makedirs(page_dir, exist_ok=True)
@@ -460,11 +494,16 @@ def read_pdf(pdf_path, folder, job_id):
                 "height": height,
                 "frames": [],
                 "structures": [],
+                "reactions": [],
+                "page_mode": page_infos[0]["mode"] if page_infos else "vector",
             }]
-            return {"status": "rejected", "kind": "pdf", "reason": "没有找到结构式。", "pages": pages}, clips, crops
+            return (
+                {"status": "rejected", "kind": "pdf", "reason": "没有找到结构式。", "pages": pages},
+                clips, crops, cdxmls, rxn_clips,
+            )
 
         initial_page = next(i for i, f in enumerate(found_by_page) if f)
-        for pg, found in zip(doc, found_by_page):
+        for pg, pinfo, found in zip(doc, page_infos, found_by_page):
             number = pg.number + 1
             page_dir = os.path.join(folder, f"p{number}")
             os.makedirs(page_dir, exist_ok=True)
@@ -478,85 +517,191 @@ def read_pdf(pdf_path, folder, job_id):
             for item in found:
                 index = next_index(page_dir)
                 if item["touch"]:
-                    slots.append((item, index, None))
+                    slots.append((item, index, None, ""))
                 else:
                     crop = os.path.join(page_dir, f"crop{index:02d}.png")
                     Image.fromarray(item["crop"]).save(crop)
                     crop_paths.append(crop)
-                    slots.append((item, index, crop))
+                    c_url = f"/jobs/{job_id}/p{number}/crop{index:02d}.png"
+                    slots.append((item, index, crop, c_url))
             preds = predict_files(crop_paths) if crop_paths else []
             pred_iter = iter(preds)
             p_idx = len(pages)
-            for item, index, crop in slots:
+            for item, index, crop, c_url in slots:
                 s_idx = len(structures)
                 if crop is None:
                     out, clip = pending_structure(item["touch"]), ""
                 else:
                     pred = next(pred_iter)
                     out, clip, _ok = recognize_from_pred(
-                        crop, pred, page_dir, index, f"/jobs/{job_id}/p{number}/s{index:02d}.png"
+                        crop, pred, page_dir, index, f"/jobs/{job_id}/p{number}/s{index:02d}.png",
+                        crop_url=c_url,
                     )
                     crops[(p_idx, s_idx)] = crop
                 extra_clips = out.pop("_clips", {})
+                extra_cdxmls = out.pop("_cdxmls", {})
                 for k, cpath in extra_clips.items():
                     clips[(p_idx, s_idx, k)] = cpath
+                for k, cxml in extra_cdxmls.items():
+                    cdxmls[(p_idx, s_idx, k)] = cxml
                 clips[(p_idx, s_idx)] = clip
                 frames.append({"box": frame_px(item["box"], scale), "structure": s_idx, "pt": item["box"]})
                 structures.append(out)
+
+            reactions = []
+            if len(frames) >= 2:
+                try:
+                    rxn_scale = 2.5
+                    rgb_rxn, rect = inkboxes.render(pg, scale=rxn_scale)
+                    if pinfo["mode"] == "raster":
+                        rgb_rxn = detector.normalize_bitmap_rgb(rgb_rxn)
+                    reactions = scheme.build_page_reactions(
+                        frames, structures, rgb_rxn,
+                        px_per_pt=rxn_scale,
+                        preview_scale_x=width / max(rgb_rxn.shape[1], 1),
+                        preview_scale_y=height / max(rgb_rxn.shape[0], 1),
+                        fitz_page=(pg if pinfo["mode"] != "raster" else None),
+                        page_rect=rect,
+                    )
+                except Exception:
+                    reactions = []
+
             pages.append({
                 "page": number,
                 "source": f"/jobs/{job_id}/p{number}/source.png",
                 "width": width,
                 "height": height,
                 "scale": scale,
+                "page_mode": pinfo["mode"],
                 "frames": frames,
                 "structures": structures,
+                "reactions": reactions,
             })
     finally:
         doc.close()
     view = {"status": "rejected", "kind": "pdf", "reason": "", "initial_page": initial_page, "pages": pages}
     refresh_status(view)
-    return view, clips, crops
+    return view, clips, crops, cdxmls, rxn_clips
 
 
 def read_image(image_path, folder, job_id, title):
-    sample = page.image_via_predict(
-        models(), folder, "doc", title, image_path, "structures", "", models().predict_molnextr,
-    )
+    page.ensure_dirs()
+    doc_dir = os.path.join(folder, "doc")
+    os.makedirs(doc_dir, exist_ok=True)
     source_name = "source" + os.path.splitext(image_path)[1].lower()
-    source_file = os.path.join(folder, "doc", source_name)
-    width = height = 1
-    if os.path.isfile(source_file):
-        with Image.open(source_file) as image:
-            width, height = image.size
-    raw_page = (sample.get("pages") or [{}])[0]
-    structures = []
+    source_file = os.path.join(doc_dir, source_name)
+    if os.path.abspath(image_path) != os.path.abspath(source_file):
+        shutil.copyfile(image_path, source_file)
+
+    with Image.open(source_file) as im:
+        width, height = im.size
+
+    source_url = f"/jobs/{job_id}/doc/{source_name}"
+    det = detector.detect_image_structures(source_file, pad_px=CROP_PAD_PX)
     clips = {}
+    cdxmls = {}
+    rxn_clips = {}
+    crops = {}
+
+    if det.get("rejected") or not det.get("items"):
+        return {
+            "status": "rejected",
+            "kind": "image",
+            "reason": det.get("reason") or "没有找到结构式。",
+            "pages": [{
+                "page": 1,
+                "source": source_url,
+                "width": width,
+                "height": height,
+                "page_mode": "image",
+                "frames": [],
+                "structures": [],
+                "reactions": [],
+            }],
+        }, clips, crops, cdxmls, rxn_clips
+
+    slots = []
+    crop_paths = []
+    for item in det["items"]:
+        index = next_index(doc_dir)
+        if item.get("full_image"):
+            crop_path = source_file
+            crop_url = source_url
+        else:
+            crop_path = os.path.join(doc_dir, f"crop{index:02d}.png")
+            Image.fromarray(item["crop"]).save(crop_path)
+            crop_url = f"/jobs/{job_id}/doc/crop{index:02d}.png"
+        crop_paths.append(crop_path)
+        slots.append((item, index, crop_path, crop_url))
+
+    preds = predict_files(crop_paths) if crop_paths else []
     frames = []
-    for index, packed in enumerate(raw_page.get("structures") or []):
-        out = public_structure(packed, f"/jobs/{job_id}/doc/s{index:02d}.png")
-        out["pending"] = False
-        out["review"] = review_notes(packed.get("raw_mol") or packed.get("mol") or "", packed.get("smiles") or "") if out["ok"] else []
-        if out["review"]:
-            out["reason"] = "需复核：" + "；".join(out["review"]) + "。" + (out["reason"] or "")
+    structures = []
+    for (item, index, crop_path, crop_url), pred in zip(slots, preds):
+        s_idx = len(structures)
+        out, clip, _ok = recognize_from_pred(
+            crop_path, pred, doc_dir, index, f"/jobs/{job_id}/doc/s{index:02d}.png",
+            crop_url=crop_url,
+        )
+        extra_clips = out.pop("_clips", {})
+        extra_cdxmls = out.pop("_cdxmls", {})
+        for k, cpath in extra_clips.items():
+            clips[(0, s_idx, k)] = cpath
+        for k, cxml in extra_cdxmls.items():
+            cdxmls[(0, s_idx, k)] = cxml
+        clips[(0, s_idx)] = clip
+        crops[(0, s_idx)] = crop_path
+        b = item["box"]
+        frames.append({
+            "box": [round(float(b[0]), 2), round(float(b[1]), 2), round(float(b[2]), 2), round(float(b[3]), 2)],
+            "structure": s_idx,
+        })
         structures.append(out)
-        clips[(0, index)] = clip_of(packed)
-    if structures:
-        frames, width, height = page.full_image_frame(source_file)
-    status = "ready" if sample.get("status") == "structures" else "rejected"
-    return {
-        "status": status,
+
+    reactions = []
+    if len(frames) >= 2:
+        try:
+            reactions = scheme.build_page_reactions(
+                frames, structures, det["norm_rgb"],
+                px_per_pt=det.get("scale_est") or 2.5,
+                preview_scale_x=1.0,
+                preview_scale_y=1.0,
+            )
+        except Exception:
+            reactions = []
+
+    page_view = {
+        "page": 1,
+        "source": source_url,
+        "width": width,
+        "height": height,
+        "page_mode": "image",
+        "frames": frames,
+        "structures": structures,
+        "reactions": reactions,
+    }
+
+    if 1 <= len(reactions) <= 2:
+        try:
+            updated_rxn, rclip = scheme.assemble_and_render_reaction(
+                models(), page, page_view, reactions[0],
+                lambda sidx, sel: cdxmls.get((0, sidx, sel), ""),
+                doc_dir, "rxn00", f"/jobs/{job_id}/doc",
+            )
+            reactions[0] = updated_rxn
+            if rclip:
+                rxn_clips[(0, 0)] = rclip
+        except Exception:
+            pass
+
+    view = {
+        "status": "rejected",
         "kind": "image",
-        "reason": sample.get("reason") or "",
-        "pages": [{
-            "page": 1,
-            "source": f"/jobs/{job_id}/doc/{source_name}",
-            "width": width,
-            "height": height,
-            "frames": frames,
-            "structures": structures,
-        }],
-    }, clips
+        "reason": "",
+        "pages": [page_view],
+    }
+    refresh_status(view)
+    return view, clips, crops, cdxmls, rxn_clips
 
 
 def recognize(src, name, kind_hint):
@@ -567,22 +712,26 @@ def recognize(src, name, kind_hint):
     ext = extension_of(name)
     JOB["serial"] = {}
     crops = {}
+    cdxmls = {}
+    rxn_clips = {}
     if ext == ".pdf" or kind_hint == "pdf":
         stored = os.path.join(folder, "upload.pdf")
         if os.path.abspath(src) != os.path.abspath(stored):
             shutil.copyfile(src, stored)
-        view, clips, crops = read_pdf(stored, folder, job_id)
+        view, clips, crops, cdxmls, rxn_clips = read_pdf(stored, folder, job_id)
         JOB["source"] = stored
     else:
         staged = stage_image(src, folder)
-        view, clips = read_image(staged, folder, job_id, safe_name(name))
+        view, clips, crops, cdxmls, rxn_clips = read_image(staged, folder, job_id, safe_name(name))
         doc_dir = os.path.join(folder, "doc")
-        JOB["serial"][doc_dir] = len(view["pages"][0]["structures"]) - 1
+        JOB["serial"][doc_dir] = max(JOB["serial"].get(doc_dir, -1), len(view["pages"][0]["structures"]) - 1)
         JOB["source"] = os.path.join(doc_dir, "source" + os.path.splitext(staged)[1].lower())
     view["name"] = safe_name(name)
     view["id"] = job_id
     JOB["id"] = job_id
     JOB["clips"] = clips
+    JOB["cdxmls"] = cdxmls
+    JOB["rxn_clips"] = rxn_clips
     JOB["crops"] = crops
     JOB["view"] = view
     JOB["folder"] = folder
@@ -600,8 +749,9 @@ def box_overlap(a, b):
 
 
 def refresh_status(view):
-    kept = pending = review = 0
+    kept = pending = review = rxns = 0
     for page_view in view.get("pages") or []:
+        rxns += len(page_view.get("reactions") or [])
         for frame in page_view.get("frames") or []:
             structure = page_view["structures"][frame["structure"]]
             kept += 1 if structure.get("ok") else 0
@@ -609,10 +759,110 @@ def refresh_status(view):
             pending += 1 if structure.get("pending") else 0
     note = f"其中 {review} 个需复核。" if review else ""
     note += f"另有 {pending} 个框待确认。" if pending else ""
+    rxn_note = f"检出 {rxns} 步反应。" if rxns else ""
     if kept:
-        view["status"], view["reason"] = "ready", f"收下 {kept} 个结构。{note}"
+        view["status"], view["reason"] = "ready", f"收下 {kept} 个结构。{rxn_note}{note}"
     elif any(page_view.get("frames") for page_view in view.get("pages") or []):
         view["status"], view["reason"] = "rejected", f"这些框没有通过识别。{note}"
+    else:
+        view["status"] = "rejected"
+        if not view.get("reason"):
+            view["reason"] = "没有找到结构式。"
+
+
+def _invalidate_reactions_for_frame(page_index, frame_index):
+    view = JOB.get("view")
+    if not view:
+        return
+    page_view = view["pages"][page_index]
+    for r_idx, rxn in enumerate(page_view.get("reactions") or []):
+        members = set(rxn.get("reactants") or []) | set(rxn.get("agents") or []) | set(rxn.get("products") or [])
+        if frame_index in members:
+            rxn["reaction_smiles"] = scheme.compute_reaction_smiles(page_view, rxn)
+            rxn["render"] = ""
+            rxn["ok"] = False
+            JOB.get("rxn_clips", {}).pop((page_index, r_idx), None)
+
+
+def select_candidate_for_frame(page_index, frame_index, candidate_index):
+    """Record user's active candidate choice so reaction assembly uses it."""
+    view = JOB.get("view")
+    if not view:
+        raise ValueError("先打开一份文件。")
+    page_view = view["pages"][page_index]
+    frame = page_view["frames"][frame_index]
+    st = page_view["structures"][frame["structure"]]
+    cands = st.get("candidates") or []
+    sel = max(0, min(int(candidate_index), max(0, len(cands) - 1)))
+    st["selected_candidate"] = sel
+    _invalidate_reactions_for_frame(page_index, frame_index)
+    return view
+
+
+def render_reaction_on_page(page_index, rxn_index, updates=None):
+    """Create or update a reaction step and render its ACS1996 ChemDraw preview & VjCD clip."""
+    view = JOB.get("view")
+    if not view:
+        raise ValueError("先打开一份文件。")
+    page_view = view["pages"][page_index]
+    reactions = page_view.setdefault("reactions", [])
+    updates = updates or {}
+
+    if updates.get("create"):
+        rxn = {
+            "id": len(reactions),
+            "label": f"步骤 {len(reactions) + 1}",
+            "arrow_kind": updates.get("arrow_kind") or "forward",
+            "arrow_dir": "right",
+            "arrow_box": [],
+            "reactants": [int(i) for i in (updates.get("reactants") or [])],
+            "agents": [int(i) for i in (updates.get("agents") or [])],
+            "products": [int(i) for i in (updates.get("products") or [])],
+            "above_text": str(updates.get("above_text") or ""),
+            "below_text": str(updates.get("below_text") or ""),
+            "render": "",
+            "reaction_smiles": "",
+            "rxn": "",
+            "ok": False,
+        }
+        rxn["reaction_smiles"] = scheme.compute_reaction_smiles(page_view, rxn)
+        reactions.append(rxn)
+        rxn_index = len(reactions) - 1
+        refresh_status(view)
+        if not rxn["reactants"] and not rxn["products"]:
+            view["focus_reaction"] = {"page": page_index, "reaction": rxn_index}
+            return view
+    else:
+        rxn = reactions[rxn_index]
+        for key in ("reactants", "agents", "products"):
+            if key in updates and updates[key] is not None:
+                rxn[key] = [int(i) for i in updates[key]]
+        for key in ("above_text", "below_text", "arrow_kind"):
+            if key in updates and updates[key] is not None:
+                rxn[key] = str(updates[key])
+
+    folder, job_id = JOB["folder"], view["id"]
+    if view.get("kind") == "pdf":
+        number = page_view["page"]
+        out_dir = os.path.join(folder, f"p{number}")
+        url_prefix = f"/jobs/{job_id}/p{number}"
+    else:
+        out_dir = os.path.join(folder, "doc")
+        url_prefix = f"/jobs/{job_id}/doc"
+
+    serial_idx = next_index(out_dir)
+    stem = f"rxn{rxn_index:02d}_{serial_idx:02d}"
+    cdxml_store = JOB.get("cdxmls") or {}
+    updated_rxn, clip_path = scheme.assemble_and_render_reaction(
+        models(), page, page_view, rxn,
+        lambda sidx, sel: cdxml_store.get((page_index, sidx, sel), ""),
+        out_dir, stem, url_prefix,
+    )
+    reactions[rxn_index] = updated_rxn
+    if clip_path:
+        JOB.setdefault("rxn_clips", {})[(page_index, rxn_index)] = clip_path
+    view["focus_reaction"] = {"page": page_index, "reaction": rxn_index}
+    return view
 
 
 def recognize_box(page_index, box):
@@ -643,6 +893,7 @@ def recognize_box(page_index, box):
         crop = os.path.join(page_dir, f"crop{index:02d}.png")
         page.crop_page(JOB["source"], number - 1, box_pt, crop, scale=4.0)
         url = f"/jobs/{job_id}/p{number}/s{index:02d}.png"
+        crop_url = f"/jobs/{job_id}/p{number}/crop{index:02d}.png"
         extra = {"pt": box_pt}
     else:
         page_dir = os.path.join(folder, "doc")
@@ -651,10 +902,12 @@ def recognize_box(page_index, box):
         with Image.open(JOB["source"]) as image:
             image.convert("RGB").crop((int(x0), int(y0), int(round(x1)), int(round(y1)))).save(crop)
         url = f"/jobs/{job_id}/doc/s{index:02d}.png"
+        crop_url = f"/jobs/{job_id}/doc/crop{index:02d}.png"
         extra = {}
-    out, clip, _ok = recognize_crop(crop, page_dir, index, url)
+    out, clip, _ok = recognize_crop(crop, page_dir, index, url, crop_url=crop_url)
     out["manual"] = True
     extra_clips = out.pop("_clips", {})
+    extra_cdxmls = out.pop("_cdxmls", {})
     structures = page_view["structures"]
     frames = page_view["frames"]
     structure_index = len(structures)
@@ -662,6 +915,8 @@ def recognize_box(page_index, box):
     JOB["clips"][(page_index, structure_index)] = clip
     for k, cpath in extra_clips.items():
         JOB["clips"][(page_index, structure_index, k)] = cpath
+    for k, cxml in extra_cdxmls.items():
+        JOB.setdefault("cdxmls", {})[(page_index, structure_index, k)] = cxml
     JOB["crops"][(page_index, structure_index)] = crop
     new_frame = {"box": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
                  "structure": structure_index, "manual": True, **extra}
@@ -676,6 +931,7 @@ def recognize_box(page_index, box):
         replaced = len(frames) - 1
     else:
         frames[replaced] = new_frame
+    _invalidate_reactions_for_frame(page_index, replaced)
     refresh_status(view)
     view["focus"] = {"page": page_index, "frame": replaced}
     return view
@@ -691,6 +947,8 @@ def deep_recognize_frame(page_index, frame_index):
     old_struct_idx = frame["structure"]
     folder, job_id = JOB["folder"], view["id"]
     crop = JOB.get("crops", {}).get((page_index, old_struct_idx), "")
+    old_st = page_view["structures"][old_struct_idx] if old_struct_idx < len(page_view["structures"]) else {}
+    crop_url = old_st.get("crop_url") or ""
     if view.get("kind") == "pdf":
         number = page_view["page"]
         page_dir = os.path.join(folder, f"p{number}")
@@ -703,6 +961,7 @@ def deep_recognize_frame(page_index, frame_index):
                 box_pt = [b[0] / scale, b[1] / scale, b[2] / scale, b[3] / scale]
             crop = os.path.join(page_dir, f"crop{index:02d}.png")
             page.crop_page(JOB["source"], number - 1, box_pt, crop, scale=4.0)
+            crop_url = f"/jobs/{job_id}/p{number}/crop{index:02d}.png"
         url = f"/jobs/{job_id}/p{number}/s{index:02d}.png"
     else:
         page_dir = os.path.join(folder, "doc")
@@ -712,20 +971,25 @@ def deep_recognize_frame(page_index, frame_index):
             crop = os.path.join(page_dir, f"crop{index:02d}.png")
             with Image.open(JOB["source"]) as image:
                 image.convert("RGB").crop((int(b[0]), int(b[1]), int(round(b[2])), int(round(b[3])))).save(crop)
+            crop_url = f"/jobs/{job_id}/doc/crop{index:02d}.png"
         url = f"/jobs/{job_id}/doc/s{index:02d}.png"
 
-    out, clip, _ok = recognize_crop(crop, page_dir, index, url, include_decimer=True, force_escalate=True)
+    out, clip, _ok = recognize_crop(crop, page_dir, index, url, include_decimer=True, force_escalate=True, crop_url=crop_url)
     if frame.get("manual"):
         out["manual"] = True
     extra_clips = out.pop("_clips", {})
+    extra_cdxmls = out.pop("_cdxmls", {})
     structures = page_view["structures"]
     new_struct_idx = len(structures)
     structures.append(out)
     JOB["clips"][(page_index, new_struct_idx)] = clip
     for k, cpath in extra_clips.items():
         JOB["clips"][(page_index, new_struct_idx, k)] = cpath
+    for k, cxml in extra_cdxmls.items():
+        JOB.setdefault("cdxmls", {})[(page_index, new_struct_idx, k)] = cxml
     JOB["crops"][(page_index, new_struct_idx)] = crop
     frame["structure"] = new_struct_idx
+    _invalidate_reactions_for_frame(page_index, frame_index)
     refresh_status(view)
     view["focus"] = {"page": page_index, "frame": frame_index}
     return view
@@ -874,11 +1138,12 @@ def copy_structure(kind, text, clip_file):
     win32clipboard.OpenClipboard()
     try:
         win32clipboard.EmptyClipboard()
-        if kind == "mol" and clip_file and os.path.isfile(clip_file):
+        if kind in ("mol", "rxn_cdx") and clip_file and os.path.isfile(clip_file):
             fmt = win32clipboard.RegisterClipboardFormat("ChemDraw Interchange Format")
             win32clipboard.SetClipboardData(fmt, open(clip_file, "rb").read())
-            win32clipboard.SetClipboardData(13, text)
-            return "已放入 ChemDraw，可直接粘贴。"
+            if text:
+                win32clipboard.SetClipboardData(13, text)
+            return "已放入 ChemDraw，可直接粘贴整条反应式。" if kind == "rxn_cdx" else "已放入 ChemDraw，可直接粘贴。"
         win32clipboard.SetClipboardData(13, text)
         return "已复制文本。"
     finally:
@@ -948,7 +1213,49 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/deep-recognize":
             self.deep_recognize(body)
             return
+        if parsed.path == "/api/select-candidate":
+            self.select_candidate(body)
+            return
+        if parsed.path == "/api/render-reaction":
+            self.render_reaction(body)
+            return
         self.send_error(404)
+
+    def select_candidate(self, body):
+        try:
+            payload = json.loads(body.decode("utf-8"))
+            page_index = int(payload.get("page"))
+            frame_index = int(payload.get("frame"))
+            cand_index = int(payload.get("candidate") or 0)
+        except Exception:
+            self.send_json({"ok": False, "message": "参数读不出来。"}, 400)
+            return
+        try:
+            view = select_candidate_for_frame(page_index, frame_index, cand_index)
+            self.send_json({"ok": True, "view": view})
+        except (ValueError, IndexError, KeyError) as exc:
+            self.send_json({"ok": False, "message": str(exc) or "没有这一框。"}, 400)
+
+    def render_reaction(self, body):
+        try:
+            payload = json.loads(body.decode("utf-8"))
+            page_index = int(payload.get("page"))
+            rxn_index = int(payload.get("reaction") or 0)
+        except Exception:
+            self.send_json({"ok": False, "message": "反应步骤参数读不出来。"}, 400)
+            return
+        if not LOCK.acquire(blocking=False):
+            self.send_json({"ok": False, "message": "等这一份识别完。"}, 409)
+            return
+        try:
+            view = on_sta(render_reaction_on_page, page_index, rxn_index, payload)
+            self.send_json({"ok": True, "view": view})
+        except (ValueError, IndexError, KeyError) as exc:
+            self.send_json({"ok": False, "message": str(exc) or "没有这条反应步骤。"}, 400)
+        except Exception as exc:
+            self.send_json({"ok": False, "message": str(exc)[:180]}, 500)
+        finally:
+            LOCK.release()
 
     def deep_recognize(self, body):
         try:
@@ -1001,6 +1308,34 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "message": "复制内容读不出来。"}, 400)
             return
         view = JOB.get("view") or {}
+        kind = payload.get("kind") or "mol"
+        if kind in ("rxn_cdx", "rxn_smiles", "rxn_block"):
+            try:
+                page_index = int(payload.get("page"))
+                rxn_index = int(payload.get("reaction"))
+                rxn = (view["pages"][page_index].get("reactions") or [])[rxn_index]
+            except Exception:
+                self.send_json({"ok": False, "message": "没有这条反应式。"}, 404)
+                return
+            if kind == "rxn_smiles":
+                text = rxn.get("reaction_smiles") or ""
+                clip = ""
+            elif kind == "rxn_block":
+                text = rxn.get("rxn") or ""
+                clip = ""
+            else:
+                text = rxn.get("rxn") or ""
+                clip = JOB.get("rxn_clips", {}).get((page_index, rxn_index), "")
+                if not clip or not os.path.isfile(clip):
+                    self.send_json({"ok": False, "message": "请先渲染这条反应式再复制。"}, 400)
+                    return
+            try:
+                message = copy_structure(kind, text, clip)
+            except Exception as exc:
+                self.send_json({"ok": False, "message": str(exc)[:160]}, 500)
+                return
+            self.send_json({"ok": True, "message": message})
+            return
         try:
             page_index = int(payload.get("page"))
             structure_index = int(payload.get("structure"))
@@ -1008,7 +1343,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.send_json({"ok": False, "message": "没有这份结果。"}, 404)
             return
-        kind = payload.get("kind") or "mol"
         cand_idx = int(payload.get("candidate") or 0)
         cands = structure.get("candidates") or []
         chosen = cands[cand_idx] if (0 <= cand_idx < len(cands)) else structure

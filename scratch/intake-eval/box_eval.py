@@ -88,25 +88,57 @@ def method_current(name, page_no, stage):
         doc.close()
 
 
-def method_ink(name, page_no):
+def _open_page_or_raster(pdf_path, page_no, rasterize_dpi=0, scan_gray=False):
+    doc = fitz.open(pdf_path)
+    pg = doc[page_no - 1]
+    if not rasterize_dpi:
+        return doc, pg
+    scale = float(rasterize_dpi) / 72.0
+    pix = pg.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    if scan_gray:
+        import numpy as np
+        arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n).copy()
+        # Simulate uneven slightly-gray scanned paper (luminance ~222..238)
+        grad = np.linspace(0.87, 0.94, pix.width, dtype=np.float32)[None, :, None]
+        arr = np.clip(arr.astype(np.float32) * grad, 0, 255).astype(np.uint8)
+        pix = fitz.Pixmap(fitz.csRGB, pix.width, pix.height, arr.tobytes(), False)
+    bdoc = fitz.open()
+    bpg = bdoc.new_page(width=pg.rect.width, height=pg.rect.height)
+    bpg.insert_image(pg.rect, pixmap=pix)
+    doc.close()
+    return bdoc, bpg
+
+
+def method_ink(name, page_no, rasterize_dpi=0, scan_gray=False):
     sys.path.insert(0, os.path.join(ROOT, "..", "intake-v0.1"))
     import boxes
-    doc = fitz.open(PDFS[name])
+    doc, pg = _open_page_or_raster(PDFS[name], page_no, rasterize_dpi=rasterize_dpi, scan_gray=scan_gray)
     try:
-        return boxes.page_boxes(doc[page_no - 1])
+        return boxes.page_boxes(pg, mode="ink")
+    finally:
+        doc.close()
+
+
+def method_hybrid(name, page_no, rasterize_dpi=0, scan_gray=False):
+    sys.path.insert(0, os.path.join(ROOT, "..", "intake-v0.1"))
+    import boxes
+    doc, pg = _open_page_or_raster(PDFS[name], page_no, rasterize_dpi=rasterize_dpi, scan_gray=scan_gray)
+    try:
+        return boxes.page_boxes(pg, mode="hybrid")
     finally:
         doc.close()
 
 
 METHODS = {
     "ink": method_ink,
-    "current": lambda n, p: method_current(n, p, "kept"),
-    "sealed": lambda n, p: method_current(n, p, "sealed"),
-    "raw": lambda n, p: method_current(n, p, "raw"),
+    "hybrid": method_hybrid,
+    "current": lambda n, p, **_kw: method_current(n, p, "kept"),
+    "sealed": lambda n, p, **_kw: method_current(n, p, "sealed"),
+    "raw": lambda n, p, **_kw: method_current(n, p, "raw"),
 }
 
 
-def run(method, out_dir=None, verbose=True):
+def run(method, out_dir=None, verbose=True, rasterize_dpi=0, scan_gray=False):
     gt = json.load(open(os.path.join(ROOT, "gt.json")))
     total = {"gt": 0, "pred": 0, "found": 0, "complete": 0, "loose": 0, "fp": 0, "merged": 0}
     unverified = 0
@@ -120,7 +152,7 @@ def run(method, out_dir=None, verbose=True):
         gt.setdefault(key, {"structures": [], "ignore": []})
         name, page_no = key.split("|")[0], int(key.split("|")[1])
         t0 = time.time()
-        pred = [list(map(float, b)) for b in METHODS[method](name, page_no)]
+        pred = [list(map(float, b)) for b in METHODS[method](name, page_no, rasterize_dpi=rasterize_dpi, scan_gray=scan_gray)]
         if not gt[key]["structures"] and not gt[key]["ignore"]:
             unverified += len(pred)
             continue
@@ -157,5 +189,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--method", default="current", choices=sorted(METHODS))
     ap.add_argument("--overlay", default="")
+    ap.add_argument("--rasterize-dpi", type=int, default=0, help="simulate pure-bitmap scanned pages at this DPI")
+    ap.add_argument("--scan-gray", action="store_true", help="simulate uneven gray scanned paper background")
     args = ap.parse_args()
-    run(args.method, args.overlay or None)
+    run(args.method, args.overlay or None, rasterize_dpi=args.rasterize_dpi, scan_gray=args.scan_gray)

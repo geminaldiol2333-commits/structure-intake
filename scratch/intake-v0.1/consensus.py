@@ -30,6 +30,7 @@ PROTO = os.path.join(os.path.dirname(ROOT), "intake-prototypes")
 
 BASE_WEIGHTS = {
     "decimer": 1.45,
+    "decimer_beam": 0.35,
     "molnextr": 1.05,
     "molscribe": 1.02,
     "como": 0.90,
@@ -317,17 +318,80 @@ for line in sys.stdin:
 
 
 class DecimerWorker:
-    """Persistent lazy CPU subprocess for DECIMER 2.7.1 (uses 0 MB GPU VRAM)."""
+    """In-process decimer-torch (CUDA) Deep Solve engine with TF CPU subprocess fallback."""
 
     def __init__(self):
         self._proc = None
+        self._torch_mod = None
+        self._torch_device = None
+        self._torch_failed = False
         self._lock = threading.Lock()
 
+    def _import_decimer_torch(self):
+        try:
+            import decimer_torch
+            return decimer_torch
+        except ImportError:
+            import sys
+            cand = r"D:\AI_Tools\decimer-torch\src"
+            if os.path.isdir(cand):
+                if cand not in sys.path:
+                    sys.path.insert(0, cand)
+                try:
+                    import decimer_torch
+                    return decimer_torch
+                except Exception:
+                    return None
+            return None
+
+    def _torch_available(self):
+        backend = os.environ.get("DECIMER_BACKEND", "auto").strip().lower()
+        if backend == "tf" or self._torch_failed:
+            return False
+        mod = self._import_decimer_torch()
+        if mod is None:
+            return False
+        try:
+            from decimer_torch.weights import resolve_weights_path
+            import torch
+            resolve_weights_path(hand_drawn=False, dtype=torch.float32)
+            return True
+        except Exception:
+            return False
+
     def available(self):
+        if self._torch_available():
+            return True
+        if os.environ.get("DECIMER_BACKEND", "auto").strip().lower() == "torch":
+            return False
         py, _ = _decimer_paths()
         return bool(py)
 
-    def _ensure(self):
+    def _ensure_torch(self):
+        if self._torch_mod is not None:
+            return True
+        if self._torch_failed:
+            return False
+        mod = self._import_decimer_torch()
+        if mod is None:
+            self._torch_failed = True
+            return False
+        try:
+            import torch
+            dev = os.environ.get("DECIMER_TORCH_DEVICE", "").strip()
+            if not dev:
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+            mod.load_model(hand_drawn=False, device=dev, dtype="fp32")
+            self._torch_mod = mod
+            self._torch_device = dev
+            print(f"decimer-torch {dev}", flush=True)
+            return True
+        except Exception as exc:
+            print("decimer-torch load failed, falling back to TF subprocess:", exc, flush=True)
+            self._torch_failed = True
+            return False
+
+    def _ensure_tf(self):
         if self._proc is not None and self._proc.poll() is None:
             return True
         py, pystow_home = _decimer_paths()
@@ -361,22 +425,8 @@ class DecimerWorker:
             except Exception:
                 continue
 
-    def predict(self, crop_path):
-        with self._lock:
-            if not self._ensure():
-                return None
-            try:
-                self._proc.stdin.write(json.dumps({"path": crop_path}) + "\n")
-                self._proc.stdin.flush()
-                line = self._proc.stdout.readline()
-                if not line:
-                    self.close()
-                    return None
-                res = json.loads(line)
-            except Exception:
-                self.close()
-                return None
-        smi = (res.get("smiles") or "").strip() if res.get("ok") else ""
+    def _to_candidate(self, smi, engine, confidence):
+        smi = (smi or "").strip()
         if not smi:
             return None
         mol = Chem.MolFromSmiles(smi)
@@ -385,11 +435,64 @@ class DecimerWorker:
         return {
             "molfile": "",
             "smiles": Chem.MolToSmiles(mol, isomericSmiles=True),
-            "confidence": 0.88,
+            "confidence": confidence,
             "atoms": [{"atom_symbol": a.GetSymbol()} for a in mol.GetAtoms()],
-            "engine": "decimer",
+            "engine": engine,
             "smiles_only": True,
         }
+
+    def predict_candidates(self, crop_path, beam_size=3):
+        backend = os.environ.get("DECIMER_BACKEND", "auto").strip().lower()
+        if backend != "tf" and self._torch_available():
+            with self._lock:
+                if self._ensure_torch():
+                    try:
+                        cands = self._torch_mod.predict_top_k(
+                            crop_path,
+                            beam_size=max(1, int(beam_size)),
+                            device=self._torch_device,
+                            dtype="fp32",
+                        )
+                        out = []
+                        seen_iso = set()
+                        for smi, _score in cands:
+                            tag = "decimer" if not out else "decimer_beam"
+                            conf = 0.88 if not out else 0.72
+                            cand = self._to_candidate(smi, tag, conf)
+                            if cand is None or cand["smiles"] in seen_iso:
+                                continue
+                            seen_iso.add(cand["smiles"])
+                            out.append(cand)
+                            if len(out) >= 3:
+                                break
+                        if out:
+                            return out
+                    except Exception as exc:
+                        print("decimer-torch predict failed:", exc, flush=True)
+            if backend == "torch":
+                return []
+
+        with self._lock:
+            if not self._ensure_tf():
+                return []
+            try:
+                self._proc.stdin.write(json.dumps({"path": crop_path}) + "\n")
+                self._proc.stdin.flush()
+                line = self._proc.stdout.readline()
+                if not line:
+                    self.close()
+                    return []
+                res = json.loads(line)
+            except Exception:
+                self.close()
+                return []
+        smi = (res.get("smiles") or "").strip() if res.get("ok") else ""
+        cand = self._to_candidate(smi, "decimer", 0.88)
+        return [cand] if cand is not None else []
+
+    def predict(self, crop_path):
+        cands = self.predict_candidates(crop_path, beam_size=1)
+        return cands[0] if cands else None
 
     def close(self):
         proc = self._proc
@@ -590,12 +693,11 @@ def solve_complex(
             except Exception:
                 pass
 
-        # 4. DECIMER (Deep mode only)
+        # 4. DECIMER (Deep mode only: in-process decimer-torch CUDA Top-3 beam or TF CPU fallback)
         if include_decimer and DECIMER_WORKER.available():
             try:
-                dec = DECIMER_WORKER.predict(crop)
-                if dec:
-                    raw_entries.append(("decimer", dec))
+                for dec_cand in DECIMER_WORKER.predict_candidates(crop, beam_size=3):
+                    raw_entries.append((dec_cand["engine"], dec_cand))
             except Exception:
                 pass
     finally:

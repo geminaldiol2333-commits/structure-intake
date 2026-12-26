@@ -1126,6 +1126,61 @@ def render_smiles(models, smiles, dest_png):
             pass
 
 
+def render_cdxml(models, cdxml_text, dest_png, fallback_rxn=""):
+    """Render an assembled reaction CDXML (with V2000 $RXN fallback) in ChemDraw ACS1996."""
+    app = models.drawer_app()
+    doc = app.Documents.Add()
+    try:
+        apply_acs(doc)
+        loaded = False
+        if cdxml_text and cdxml_text.strip():
+            try:
+                doc.Objects.SetData("chemical/x-cdxml", 0, 0, 0, cdxml_text)
+                loaded = int(doc.Objects.Count) > 0 or int(doc.Atoms.Count) > 0
+            except Exception:
+                loaded = False
+        if not loaded and fallback_rxn and fallback_rxn.strip():
+            try:
+                doc.Objects.Clear()
+                doc.Objects.SetData("chemical/x-mdl-rxnfile", 0, 0, 0, fallback_rxn)
+                loaded = int(doc.Objects.Count) > 0 or int(doc.Atoms.Count) > 0
+            except Exception:
+                loaded = False
+        if not loaded:
+            return {"ok": False, "reason": "ChemDraw 没有收下这条反应式"}
+        clear_enhanced_stereo(doc)
+        clear_crossed_doubles(doc)
+        png = doc.Objects.GetData("image/png", 600, 0, 0)
+        raw = png if isinstance(png, (bytes, bytearray)) else bytes(png)
+        with open(dest_png, "wb") as handle:
+            handle.write(raw)
+        cdxml_out = com_text(doc, "chemical/x-cdxml")
+        rxn_out = ""
+        for rxn_mime in ("chemical/x-mdl-rxnfile", "chemical/x-mdl-rxnfile-v3000"):
+            try:
+                rxn_out = com_text(doc, rxn_mime)
+                if rxn_out and "$RXN" in rxn_out:
+                    break
+            except Exception:
+                rxn_out = ""
+        if not rxn_out and fallback_rxn:
+            rxn_out = fallback_rxn
+        clip = cdx_bytes(doc)
+        return {
+            "ok": True,
+            "atoms": int(doc.Atoms.Count),
+            "cdxml": cdxml_out,
+            "rxn": rxn_out,
+            "clip": clip,
+            "png": dest_png,
+        }
+    finally:
+        try:
+            doc.Close(0)
+        except Exception:
+            pass
+
+
 def cdx_bytes(doc):
     """The ChemDraw Interchange Format payload, read from the document.
 

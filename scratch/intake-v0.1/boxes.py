@@ -59,6 +59,118 @@ def too_small(px, scale):
     return tall < 14 and wide / max(tall, 1e-6) > 4
 
 
+def _extract_rules(mask, scale=SCALE):
+    """Detect solid & dashed long rules/dividers/arrow shafts in an ink mask."""
+    n_solid = max(8, int(LONG_RULE_PT * scale))
+    bridge_solid = max(1, int(round(0.5 * scale)))
+    horiz = cv2.dilate(mask, np.ones((1, bridge_solid), np.uint8))
+    horiz = cv2.morphologyEx(horiz, cv2.MORPH_OPEN, np.ones((1, n_solid), np.uint8))
+    vert = cv2.dilate(mask, np.ones((bridge_solid, 1), np.uint8))
+    vert = cv2.morphologyEx(vert, cv2.MORPH_OPEN, np.ones((n_solid, 1), np.uint8))
+
+    bridge_dash = max(1, int(round(3.0 * scale)))
+    max_thick = max(2, int(round(1.8 * scale)) + 1)
+    thick_v = cv2.dilate(cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((max_thick, 1), np.uint8)), np.ones((3, 3), np.uint8))
+    thick_h = cv2.dilate(cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, max_thick), np.uint8)), np.ones((3, 3), np.uint8))
+    h_dash = cv2.dilate(mask, np.ones((1, bridge_dash), np.uint8))
+    h_dash = cv2.morphologyEx(h_dash, cv2.MORPH_OPEN, np.ones((1, n_solid), np.uint8)) & (1 - thick_v)
+    v_dash = cv2.dilate(mask, np.ones((bridge_dash, 1), np.uint8))
+    v_dash = cv2.morphologyEx(v_dash, cv2.MORPH_OPEN, np.ones((n_solid, 1), np.uint8)) & (1 - thick_h)
+
+    n_long_dash = max(16, int(LONG_DASH_RULE_PT * scale))
+    h_long_dash = cv2.morphologyEx(cv2.dilate(mask, np.ones((1, bridge_dash), np.uint8)), cv2.MORPH_OPEN, np.ones((1, n_long_dash), np.uint8)) & (1 - thick_v)
+    v_long_dash = cv2.morphologyEx(cv2.dilate(mask, np.ones((bridge_dash, 1), np.uint8)), cv2.MORPH_OPEN, np.ones((n_long_dash, 1), np.uint8)) & (1 - thick_h)
+
+    external_rules = cv2.dilate(horiz | vert | h_long_dash | v_long_dash, np.ones((3, 3), np.uint8)) & mask
+    rules = cv2.dilate(horiz | vert | h_dash | v_dash, np.ones((3, 3), np.uint8))
+    return rules, external_rules
+
+
+def strip_bitmap_text_lines(mask, scale=SCALE):
+    """Suppress horizontal prose/caption text lines on textless scanned pages & screenshots."""
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    glyphs = []
+    min_h = max(3, int(round(3.5 * scale)))
+    max_h = max(8, int(round(12.5 * scale)))
+    max_w = max(8, int(round(15.0 * scale)))
+    for cid in range(1, count):
+        x, y, bw, bh, area = stats[cid]
+        if min_h <= bh <= max_h and 1 <= bw <= max_w and area >= max(4, int(round(1.5 * scale))):
+            glyphs.append((x, y, x + bw, y + bh, cid, bw, bh))
+    if len(glyphs) < 5:
+        return mask, np.zeros_like(mask)
+
+    # Cluster glyphs lying on the same horizontal text line
+    glyphs.sort(key=lambda g: ((g[1] + g[3]) * 0.5, g[0]))
+    gap_x = max(3.0, 4.8 * scale)
+    used = [False] * len(glyphs)
+    text_ids = set()
+    for i, g in enumerate(glyphs):
+        if used[i]:
+            continue
+        line = [i]
+        used[i] = True
+        cur_y = (g[1] + g[3]) * 0.5
+        cur_h = g[6]
+        # Scan nearby items on the same horizontal band
+        row_cands = [i]
+        for j in range(i + 1, len(glyphs)):
+            if used[j]:
+                continue
+            og = glyphs[j]
+            oy = (og[1] + og[3]) * 0.5
+            if oy - cur_y > max(4.0, 4.5 * scale):
+                break
+            if abs(oy - cur_y) <= max(3.0, 0.45 * max(cur_h, og[6])):
+                if 0.5 <= (og[6] / max(cur_h, 1)) <= 1.85:
+                    row_cands.append(j)
+        if len(row_cands) < 5:
+            continue
+        row_cands.sort(key=lambda idx: glyphs[idx][0])
+        run = [row_cands[0]]
+        for idx in row_cands[1:]:
+            prev = glyphs[run[-1]]
+            nxt = glyphs[idx]
+            if nxt[0] - prev[2] <= gap_x:
+                run.append(idx)
+            else:
+                if len(run) >= 6:
+                    span_w = glyphs[run[-1]][2] - glyphs[run[0]][0]
+                    med_h = sorted(glyphs[k][6] for k in run)[len(run) // 2]
+                    if span_w / max(med_h, 1) >= 4.2:
+                        for k in run:
+                            used[k] = True
+                            text_ids.add(glyphs[k][4])
+                run = [idx]
+        if len(run) >= 6:
+            span_w = glyphs[run[-1]][2] - glyphs[run[0]][0]
+            med_h = sorted(glyphs[k][6] for k in run)[len(run) // 2]
+            if span_w / max(med_h, 1) >= 4.2:
+                for k in run:
+                    used[k] = True
+                    text_ids.add(glyphs[k][4])
+
+    if not text_ids:
+        return mask, np.zeros_like(mask)
+    dropped = np.isin(labels, list(text_ids)).astype(np.uint8) & mask
+    cleaned = mask & (1 - dropped)
+    return cleaned, dropped
+
+
+def ink_mask_from_rgb(rgb, scale=SCALE, drop_rules=True, strip_text_lines=False):
+    """Build clean ink mask and removed-ink mask directly from an RGB numpy image."""
+    mask = ink_pixels(rgb)
+    removed = np.zeros_like(mask)
+    if strip_text_lines:
+        mask, dropped_text = strip_bitmap_text_lines(mask, scale=scale)
+        removed |= dropped_text
+    if drop_rules:
+        rules, external_rules = _extract_rules(mask, scale=scale)
+        removed |= external_rules
+        mask = mask & (1 - rules)
+    return mask, removed
+
+
 def page_ink(page, scale=SCALE, clip=None, drop_text=True, drop_rules=True, with_parts=False):
     """Ink mask with body text and long straight rules taken out.
 
@@ -105,29 +217,7 @@ def page_ink(page, scale=SCALE, clip=None, drop_text=True, drop_rules=True, with
             mask[b:d, a:c] = 0
     external_rules = np.zeros_like(mask)
     if drop_rules:
-        n_solid = int(LONG_RULE_PT * scale)
-        bridge_solid = max(1, int(round(0.5 * scale)))
-        horiz = cv2.dilate(mask, np.ones((1, bridge_solid), np.uint8))
-        horiz = cv2.morphologyEx(horiz, cv2.MORPH_OPEN, np.ones((1, n_solid), np.uint8))
-        vert = cv2.dilate(mask, np.ones((bridge_solid, 1), np.uint8))
-        vert = cv2.morphologyEx(vert, cv2.MORPH_OPEN, np.ones((n_solid, 1), np.uint8))
-
-        bridge_dash = int(round(3.0 * scale))
-        max_thick = int(round(1.8 * scale)) + 1
-        thick_v = cv2.dilate(cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((max_thick, 1), np.uint8)), np.ones((3, 3), np.uint8))
-        thick_h = cv2.dilate(cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, max_thick), np.uint8)), np.ones((3, 3), np.uint8))
-        h_dash = cv2.dilate(mask, np.ones((1, bridge_dash), np.uint8))
-        h_dash = cv2.morphologyEx(h_dash, cv2.MORPH_OPEN, np.ones((1, n_solid), np.uint8)) & (1 - thick_v)
-        v_dash = cv2.dilate(mask, np.ones((bridge_dash, 1), np.uint8))
-        v_dash = cv2.morphologyEx(v_dash, cv2.MORPH_OPEN, np.ones((n_solid, 1), np.uint8)) & (1 - thick_h)
-
-        n_long_dash = int(LONG_DASH_RULE_PT * scale)
-        h_long_dash = cv2.morphologyEx(cv2.dilate(mask, np.ones((1, bridge_dash), np.uint8)), cv2.MORPH_OPEN, np.ones((1, n_long_dash), np.uint8)) & (1 - thick_v)
-        v_long_dash = cv2.morphologyEx(cv2.dilate(mask, np.ones((bridge_dash, 1), np.uint8)), cv2.MORPH_OPEN, np.ones((n_long_dash, 1), np.uint8)) & (1 - thick_h)
-
-        # Only solid rules, panel-scale dashed dividers (>=95 pt) and dropped text flag a box as touching external ink.
-        external_rules = cv2.dilate(horiz | vert | h_long_dash | v_long_dash, np.ones((3, 3), np.uint8)) & mask
-        rules = cv2.dilate(horiz | vert | h_dash | v_dash, np.ones((3, 3), np.uint8))
+        rules, external_rules = _extract_rules(mask, scale=scale)
         mask = mask & (1 - rules)
     if with_parts:
         return mask, rect, rgb, (dropped_text | external_rules)
@@ -216,20 +306,13 @@ TOUCH_PT = 1.5     # removed ink this close to a structure is something touching
 TOUCH_MIN_PX = 24  # at SCALE 4, about 1.5 pt of a 1 pt stroke
 
 
-def page_structures(page, scale=SCALE, gap_pt=GAP_PT, pad_pt=2.0):
-    """Kept groups with a clean crop each.
-
-    Every pixel of the crop that is not this group's ink is white, so an arrow,
-    a bracket, a compound number or a neighbour inside the padded box does not
-    reach the recogniser. touch lists the sides where ink that was taken out
-    (a rule, an arrow shaft, a frame, a caption word) comes within TOUCH_PT of
-    the structure; such a frame is shown for review instead of recognised.
-    """
-    mask, rect, rgb, removed = page_ink(page, scale, with_parts=True)
+def _extract_groups_items(rgb, mask, removed, rect, scale=SCALE, gap_pt=GAP_PT, pad_pt=2.0, pt_coords=True):
+    """Shared group extraction + clean crop generation for PDF pages and standalone images."""
     groups, labels = ink_groups(mask, scale, gap_pt)
     height, width = mask.shape
-    pad = int(round(pad_pt * scale))
-    reach = int(round(TOUCH_PT * scale))
+    pad = max(2, int(round(pad_pt * scale)))
+    reach = max(1, int(round(TOUCH_PT * scale)))
+    touch_min = max(12, int(round(TOUCH_MIN_PX * (scale / SCALE))))
     out = []
     for group in groups:
         if too_small(group["px"], scale):
@@ -244,27 +327,82 @@ def page_structures(page, scale=SCALE, gap_pt=GAP_PT, pad_pt=2.0):
         keep = cv2.dilate(own.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         crop = rgb[b:d, a:c].copy()
         crop[~keep] = 255
-        near = cv2.dilate(own.astype(np.uint8), np.ones((2 * reach + 1, 2 * reach + 1), np.uint8)) > 0
-        hit = near & (removed[b:d, a:c] > 0) & ~own
         sides = []
-        if int(hit.sum()) >= TOUCH_MIN_PX:
-            ys, xs = np.nonzero(hit)
-            gx0, gy0, gx1, gy1 = x0 - a, y0 - b, x1 - a, y1 - b
-            band = reach + 2
-            for side, sel in (("left", xs <= gx0 + band), ("right", xs >= gx1 - band),
-                              ("top", ys <= gy0 + band), ("bottom", ys >= gy1 - band)):
-                if int(sel.sum()) >= TOUCH_MIN_PX // 2:
-                    sides.append(side)
-            if not sides:
-                sides = ["inside"]
+        if removed is not None:
+            near = cv2.dilate(own.astype(np.uint8), np.ones((2 * reach + 1, 2 * reach + 1), np.uint8)) > 0
+            hit = near & (removed[b:d, a:c] > 0) & ~own
+            if int(hit.sum()) >= touch_min:
+                ys, xs = np.nonzero(hit)
+                gx0, gy0, gx1, gy1 = x0 - a, y0 - b, x1 - a, y1 - b
+                band = reach + 2
+                for side, sel in (("left", xs <= gx0 + band), ("right", xs >= gx1 - band),
+                                  ("top", ys <= gy0 + band), ("bottom", ys >= gy1 - band)):
+                    if int(sel.sum()) >= touch_min // 2:
+                        sides.append(side)
+                if not sides:
+                    sides = ["inside"]
+        if pt_coords and rect is not None:
+            box_out = to_pt((a, b, c, d), rect, scale)
+            ink_out = to_pt(group["px"], rect, scale)
+        else:
+            box_out = [float(a), float(b), float(c), float(d)]
+            ink_out = [float(x0), float(y0), float(x1), float(y1)]
         out.append({
-            "box": to_pt((a, b, c, d), rect, scale),
-            "ink_box": to_pt(group["px"], rect, scale),
+            "box": box_out,
+            "ink_box": ink_out,
             "crop": crop,
             "touch": sides,
             "features": f,
         })
     return reading_order(out)
+
+
+def bitmap_page_structures_cv(page, rgb=None, rect=None, scale=SCALE, gap_pt=GAP_PT, pad_pt=2.0):
+    """Pure-OpenCV fallback detector for scanned/textless PDF pages when MolDet ONNX is absent."""
+    if rgb is None or rect is None:
+        rgb, rect = render(page, scale)
+        try:
+            import detector
+            rgb = detector.normalize_bitmap_rgb(rgb)
+        except Exception:
+            pass
+    mask, removed = ink_mask_from_rgb(rgb, scale=scale, drop_rules=True, strip_text_lines=True)
+    return _extract_groups_items(rgb, mask, removed, rect, scale=scale, gap_pt=gap_pt, pad_pt=pad_pt, pt_coords=True)
+
+
+def bitmap_structures_from_rgb(rgb, px_per_pt=None, pad_px=8):
+    """Pure-OpenCV multi-structure detector for standalone screenshots & bitmap images."""
+    if rgb is None or rgb.size == 0:
+        return []
+    scale = float(px_per_pt) if px_per_pt else 2.5
+    pad_pt = max(1.0, pad_px / max(scale, 0.5))
+    mask, removed = ink_mask_from_rgb(rgb, scale=scale, drop_rules=True, strip_text_lines=True)
+    items = _extract_groups_items(rgb, mask, removed, rect=None, scale=scale, gap_pt=GAP_PT, pad_pt=pad_pt, pt_coords=False)
+    for it in items:
+        it["touch"] = []  # Never auto-hold screenshot crops as pending
+    return items
+
+
+def page_structures(page, scale=SCALE, gap_pt=GAP_PT, pad_pt=2.0, mode="auto"):
+    """Kept groups with a clean crop each.
+
+    mode="ink": original ink-only pass (kept for reproducible gt.json baselines).
+    mode="auto" / "hybrid": routes scanned/raster PDF pages through detector.py
+    and refines vector/hybrid pages with MolDet-Doc when ONNX weights are present.
+    """
+    if mode in ("auto", "hybrid"):
+        import detector
+        page_info = detector.classify_pdf_page(page)
+        if page_info["mode"] == "raster":
+            return detector.detect_raster_pdf_page(page, scale=scale, pad_pt=pad_pt)
+        mask, rect, rgb, removed = page_ink(page, scale, with_parts=True)
+        items = _extract_groups_items(rgb, mask, removed, rect, scale=scale, gap_pt=gap_pt, pad_pt=pad_pt, pt_coords=True)
+        return detector.refine_vector_page_structures(
+            page, items, rgb, mask, removed, scale=scale, pad_pt=pad_pt, page_info=page_info,
+        )
+
+    mask, rect, rgb, removed = page_ink(page, scale, with_parts=True)
+    return _extract_groups_items(rgb, mask, removed, rect, scale=scale, gap_pt=gap_pt, pad_pt=pad_pt, pt_coords=True)
 
 
 def reading_order(items):
@@ -286,7 +424,12 @@ def reading_order(items):
     return ordered
 
 
-def page_boxes(page, scale=SCALE, gap_pt=GAP_PT, with_features=False):
+def page_boxes(page, scale=SCALE, gap_pt=GAP_PT, with_features=False, mode="ink"):
+    if mode in ("auto", "hybrid"):
+        items = page_structures(page, scale=scale, gap_pt=gap_pt, pad_pt=0.0, mode=mode)
+        if with_features:
+            return [{"box": it["ink_box"], "features": it.get("features") or {}, "keep": True} for it in items]
+        return [it["ink_box"] for it in items]
     mask, rect = page_ink(page, scale)
     groups, labels = ink_groups(mask, scale, gap_pt)
     boxes = []

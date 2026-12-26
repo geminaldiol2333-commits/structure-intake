@@ -14,8 +14,13 @@
     --accent: #2457d6;
     --ok: #0f7a45;
     --ok-soft: #e5f6ec;
+    --teal: #0d9488;
     --bad: #b42318;
     --bad-soft: #fdecea;
+    --diff-scaffold: #e11d48;
+    --diff-stereo: #7c3aed;
+    --diff-review: #d97706;
+    --diff-disputed: #475569;
   }
   * { box-sizing: border-box; }
   body {
@@ -65,10 +70,15 @@
   .drop strong { font-size: 20px; font-weight: 650; }
   .drop span { color: var(--muted); max-width: 420px; }
   .drop img { max-width: min(720px, 100%); max-height: 360px; border-radius: 8px; }
-  .status { margin: 0 0 12px; color: var(--muted); }
+  .status-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin: 0 0 10px; }
+  .status { margin: 0; color: var(--muted); }
   .status.bad { color: var(--bad); }
+  .mode-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .mode-pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: white; color: var(--ink); }
+  .mode-pill.on { background: var(--accent); color: white; border-color: var(--accent); font-weight: 600; }
+  .mode-pill.rxn-pill.on { background: var(--ok); border-color: var(--ok); }
   .columns { display: grid; grid-template-columns: minmax(0, 1.4fr) 220px minmax(220px, 0.75fr); gap: 12px; align-items: start; }
-  .columns.open { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(220px, 0.75fr); }
+  .columns.open { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(240px, 0.8fr); }
   .panel { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-height: 180px; }
   .panel h2 { margin: 0 0 8px; font-size: 13px; font-weight: 650; }
   .stage {
@@ -97,6 +107,12 @@
   .frame.review { border-color: #d97706; }
   .frame.review::after { background: #d97706; }
   .frame.manual::after { background: var(--ok); }
+  .frame.role-reactant { border: 2px solid var(--accent); background: rgba(36, 87, 214, 0.08); }
+  .frame.role-reactant::after { background: var(--accent); }
+  .frame.role-agent { border: 2px solid var(--teal); background: rgba(13, 148, 136, 0.10); }
+  .frame.role-agent::after { background: var(--teal); }
+  .frame.role-product { border: 2px solid var(--ok); background: rgba(15, 122, 69, 0.10); }
+  .frame.role-product::after { background: var(--ok); }
   .frame::after {
     content: attr(data-label);
     position: absolute;
@@ -109,27 +125,98 @@
     padding: 0 4px;
   }
   .frame.on { border: 2px solid #c2410c; }
+  .frame.on::after { background: #c2410c; }
+  .rxn-arrow-badge {
+    position: absolute;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid rgba(15, 122, 69, 0.7);
+    background: rgba(229, 246, 236, 0.92);
+    color: var(--ok);
+    font-size: 10px;
+    font-weight: 650;
+    line-height: 1.25;
+    transform: translate(-50%, -50%);
+    z-index: 3;
+  }
+  .rxn-arrow-badge.on { background: var(--ok); color: white; border-color: var(--ok); }
   .sheet.drawing { cursor: crosshair; }
-  .sheet.drawing .frame { pointer-events: none; }
+  .sheet.drawing .frame, .sheet.drawing .rxn-arrow-badge { pointer-events: none; }
   .rubber { position: absolute; border: 2px dashed var(--accent); background: rgba(36, 87, 214, 0.08); pointer-events: none; }
-  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
   .panel-head h2 { margin: 0; }
-  .panel-tools { display: flex; align-items: center; gap: 6px; }
+  .panel-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   button.small { padding: 3px 9px; font-size: 12px; }
   button.toggle.on { background: var(--accent); color: white; border-color: var(--accent); }
-  .frame.on::after { background: #c2410c; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .seg button { border: 0; border-right: 1px solid var(--line); border-radius: 0; padding: 3px 8px; font-size: 12px; }
+  .seg button:last-child { border-right: 0; }
+  .seg button.on { background: #eff6ff; color: var(--accent); font-weight: 600; }
   .pager { display: flex; align-items: center; gap: 10px; margin-top: 8px; color: var(--muted); font-size: 12px; }
   .pager input { flex: 1; accent-color: var(--accent); }
-  .hint { color: var(--muted); }
-  .render img { width: 100%; height: auto; background: white; }
+  .hint { color: var(--muted); font-size: 13px; }
+  .render { position: relative; background: white; border: 1px solid #edf0f5; border-radius: 8px; overflow: hidden; }
+  .render-wrap { position: relative; width: 100%; }
+  .render-wrap img.render-img { display: block; width: 100%; height: auto; background: white; }
+  .render-wrap svg.diff-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: auto; }
+  .diff-tip {
+    position: absolute;
+    left: 8px;
+    bottom: 8px;
+    max-width: calc(100% - 16px);
+    background: rgba(28, 36, 48, 0.92);
+    color: white;
+    font-size: 12px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    pointer-events: none;
+    display: none;
+    z-index: 5;
+  }
+  .overlay-stage { position: relative; width: 100%; background: white; min-height: 160px; display: flex; align-items: center; justify-content: center; }
+  .overlay-stage img.ov-base { display: block; width: 100%; height: auto; object-fit: contain; }
+  .overlay-stage img.ov-top { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: transparent; pointer-events: none; }
+  .overlay-ctrl { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .overlay-ctrl input[type="range"] { flex: 1; accent-color: var(--accent); }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 11px; color: var(--muted); }
+  .legend-item { display: inline-flex; align-items: center; gap: 4px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .dot.scaffold { background: var(--diff-scaffold); }
+  .dot.stereo { background: var(--diff-stereo); }
+  .dot.review { background: var(--diff-review); }
+  .dot.disputed { border: 1.5px dashed var(--diff-disputed); background: transparent; }
+  .diff-summary { font-size: 12px; color: #334155; background: #f8fafc; border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; margin-bottom: 8px; }
   .card { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
   .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .meta { color: var(--muted); font-size: 12px; margin-top: 4px; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
   .chip { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); background: #fff; color: var(--muted); }
-  .cand-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .chip.role-r { border-color: var(--accent); color: var(--accent); background: #eff6ff; }
+  .chip.role-a { border-color: var(--teal); color: var(--teal); background: #f0fdfa; }
+  .chip.role-p { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
+  .cand-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
   .cand-tab { font-size: 12px; padding: 4px 9px; border-radius: 3px; border: 1px solid var(--line); background: #fff; color: var(--ink); }
   .cand-tab.on { border-color: var(--accent); color: var(--accent); background: #eff6ff; font-weight: 600; }
+  .rxn-field { margin-top: 8px; }
+  .rxn-field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+  .rxn-field textarea {
+    width: 100%;
+    min-height: 46px;
+    resize: vertical;
+    font: 12px/1.4 "Segoe UI", "Microsoft YaHei", sans-serif;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--ink);
+  }
+  .rxn-field select {
+    font: inherit;
+    font-size: 12px;
+    padding: 4px 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: white;
+  }
   .toast {
     position: fixed;
     bottom: 16px;
@@ -139,6 +226,7 @@
     padding: 10px 14px;
     border-radius: 8px;
     display: none;
+    z-index: 20;
   }
 </style>
 </head>
@@ -146,7 +234,7 @@
 <header>
   <div>
     <h1>结构式提取</h1>
-    <p>v0.1 beta</p>
+    <p>v0.3 · 位图检测 · 差异高亮 · 反应式拼装</p>
   </div>
   <div class="tools">
     <button type="button" id="open">打开文件</button>
@@ -165,6 +253,11 @@ let drawMode = false;
 let drawStart = null;
 let zoomed = false;
 let openCandidate = 0;
+let showHighlight = true;
+let compareView = "render";  // "render" | "overlay" | "crop"
+let overlayAlpha = 0.55;
+let openReaction = null;     // null | {page: number, reaction: number}
+let rxnLoading = false;
 
 function esc(text) {
   return String(text ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -185,7 +278,7 @@ function empty(extra) {
   document.getElementById("main").innerHTML = `
     <div class="drop" id="drop">
       <strong>把 PDF 或图片拖到这里</strong>
-      <span>也可以点「截图」。窗口会先缩起，截完再回来，图自动贴上。</span>
+      <span>支持原生 PDF、扫描位图 PDF 与多结构反应式截图；也可点「截图」自动框选识别。</span>
       ${extra ? `<span>${esc(extra)}</span>` : ""}
     </div>`;
 }
@@ -200,10 +293,25 @@ function working(name, url) {
     </div>`;
 }
 
+function activeRxnForPage(page, pageIndex) {
+  if (!openReaction || openReaction.page !== pageIndex) return null;
+  const list = page.reactions || [];
+  return list[openReaction.reaction] || null;
+}
+
+function frameRoleInRxn(rxn, frameIndex) {
+  if (!rxn) return "";
+  if ((rxn.reactants || []).includes(frameIndex)) return "reactant";
+  if ((rxn.agents || []).includes(frameIndex)) return "agent";
+  if ((rxn.products || []).includes(frameIndex)) return "product";
+  return "";
+}
+
 function sheetHtml(page, pageIndex) {
   const frames = page.frames || [];
   const width = page.width || 1;
   const height = page.height || 1;
+  const rxn = activeRxnForPage(page, pageIndex);
   const boxes = frames.map((frame, frameIndex) => {
     const box = frame.box;
     const style = [
@@ -216,12 +324,25 @@ function sheetHtml(page, pageIndex) {
     const pending = structure.pending ? " pending" : "";
     const manual = frame.manual ? " manual" : "";
     const review = structure.ok && structure.review && structure.review.length ? " review" : "";
-    const on = openFrame && openFrame.page === pageIndex && openFrame.frame === frameIndex ? " on" : "";
-    const label = `${frameIndex + 1}${structure.pending ? "?" : review ? "!" : ""}`;
+    const role = frameRoleInRxn(rxn, frameIndex);
+    const roleCls = role ? ` role-${role}` : "";
+    const on = !rxn && openFrame && openFrame.page === pageIndex && openFrame.frame === frameIndex ? " on" : "";
+    const roleTag = role === "reactant" ? " 反" : role === "agent" ? " 剂" : role === "product" ? " 产" : "";
+    const label = `${frameIndex + 1}${structure.pending ? "?" : review ? "!" : ""}${roleTag}`;
     const name = structure.pending ? `识别框 ${frameIndex + 1} 待确认` : review ? `识别框 ${frameIndex + 1} 需复核` : `识别框 ${frameIndex + 1}`;
-    return `<button type="button" class="frame${pending}${review}${manual}${on}" style="${style}" data-page="${pageIndex}" data-frame="${frameIndex}" data-label="${label}" aria-label="${name}"></button>`;
+    return `<button type="button" class="frame${pending}${review}${manual}${roleCls}${on}" style="${style}" data-page="${pageIndex}" data-frame="${frameIndex}" data-label="${label}" aria-label="${name}"></button>`;
   }).join("");
-  return `<div class="sheet${drawMode ? " drawing" : ""}" data-page="${pageIndex}" style="--aspect: ${width} / ${height}"><img src="${esc(page.source)}" width="${width}" height="${height}" alt="来源"><div class="frames">${boxes}</div></div>`;
+
+  const arrows = (page.reactions || []).map((r, rIdx) => {
+    const ab = r.arrow_box || [];
+    if (ab.length < 4) return "";
+    const cx = 100 * ((ab[0] + ab[2]) * 0.5) / width;
+    const cy = 100 * ((ab[1] + ab[3]) * 0.5) / height;
+    const isOn = openReaction && openReaction.page === pageIndex && openReaction.reaction === rIdx;
+    return `<button type="button" class="rxn-arrow-badge${isOn ? " on" : ""}" style="left:${cx.toFixed(2)}%;top:${cy.toFixed(2)}%" data-rxn-page="${pageIndex}" data-rxn="${rIdx}" title="点击查看并拼装${esc(r.label || "")}">R${rIdx + 1}→</button>`;
+  }).join("");
+
+  return `<div class="sheet${drawMode ? " drawing" : ""}" data-page="${pageIndex}" style="--aspect: ${width} / ${height}"><img src="${esc(page.source)}" width="${width}" height="${height}" alt="来源"><div class="frames">${boxes}${arrows}</div></div>`;
 }
 
 function sourceHtml(page, pageIndex) {
@@ -231,7 +352,9 @@ function sourceHtml(page, pageIndex) {
   const stage = `<div class="stage${zoomed ? " zoomed" : ""}">${sheet}</div>`;
   if (pages.length < 2) return stage;
   const nBoxes = (page.frames || []).length;
-  return `${stage}<div class="pager"><button type="button" class="small" id="prev-page" ${lit <= 0 ? "disabled" : ""}>上一页</button><input type="range" min="0" max="${pages.length - 1}" value="${lit}" step="1" aria-label="文献页"><button type="button" class="small" id="next-page" ${lit >= pages.length - 1 ? "disabled" : ""}>下一页</button><span>第 ${page.page} / ${pages.length} 页 · ${nBoxes} 框</span></div>`;
+  const nRxn = (page.reactions || []).length;
+  const rxnTxt = nRxn ? ` · ${nRxn} 步反应` : "";
+  return `${stage}<div class="pager"><button type="button" class="small" id="prev-page" ${lit <= 0 ? "disabled" : ""}>上一页</button><input type="range" min="0" max="${pages.length - 1}" value="${lit}" step="1" aria-label="文献页"><button type="button" class="small" id="next-page" ${lit >= pages.length - 1 ? "disabled" : ""}>下一页</button><span>第 ${page.page} / ${pages.length} 页 · ${nBoxes} 框${rxnTxt}</span></div>`;
 }
 
 function hitsAt(page, x, y) {
@@ -245,6 +368,152 @@ function hitsAt(page, x, y) {
   return hits.map((hit) => hit.index);
 }
 
+function buildDiffSvg(active) {
+  if (!showHighlight || !active || !active.layout || !active.layout.atoms || !active.layout.atoms.length) {
+    return {svg: "", counts: {scaffold: 0, stereo: 0, review: 0, disputed: 0}};
+  }
+  const layout = active.layout;
+  const W = layout.w || 1000;
+  const H = layout.h || 1000;
+  const rBase = Math.max(10, (layout.r || 0.03) * Math.max(W, H));
+  const atomByIdx = {};
+  layout.atoms.forEach((a) => { atomByIdx[a.i] = a; });
+
+  const diff = active.diff || {atoms: [], bonds: []};
+  const issues = active.issues || {atoms: [], bonds: []};
+  const counts = {scaffold: 0, stereo: 0, review: 0, disputed: 0};
+
+  const parts = [];
+
+  function styleFor(kind) {
+    if (kind === "scaffold") return {color: "#e11d48", dash: "", bucket: "scaffold"};
+    if (kind === "stereo") return {color: "#7c3aed", dash: "", bucket: "stereo"};
+    if (kind === "disputed_stereo") return {color: "#7c3aed", dash: "6 4", bucket: "disputed"};
+    if (kind === "disputed_scaffold") return {color: "#475569", dash: "6 4", bucket: "disputed"};
+    return {color: "#d97706", dash: "", bucket: "review"};
+  }
+
+  const allBonds = [...(diff.bonds || []), ...(issues.bonds || [])];
+  allBonds.forEach((b) => {
+    const a1 = atomByIdx[b.u];
+    const a2 = atomByIdx[b.v];
+    if (!a1 || !a2) return;
+    const st = styleFor(b.kind);
+    counts[st.bucket] += 1;
+    const sw = Math.max(8, rBase * 0.72);
+    const dashAttr = st.dash ? ` stroke-dasharray="${st.dash}"` : "";
+    parts.push(
+      `<line class="hl-item" x1="${(a1.x * W).toFixed(1)}" y1="${(a1.y * H).toFixed(1)}" x2="${(a2.x * W).toFixed(1)}" y2="${(a2.y * H).toFixed(1)}" stroke="${st.color}" stroke-opacity="0.32" stroke-width="${sw.toFixed(1)}" stroke-linecap="round"${dashAttr} data-tip="${esc(b.tip || "")}"><title>${esc(b.tip || "")}</title></line>`
+    );
+  });
+
+  const allAtoms = [...(diff.atoms || []), ...(issues.atoms || [])];
+  allAtoms.forEach((item) => {
+    const a = atomByIdx[item.i];
+    if (!a) return;
+    const st = styleFor(item.kind);
+    counts[st.bucket] += 1;
+    const fillOp = st.dash ? "0.10" : "0.22";
+    const strokeW = Math.max(2, rBase * 0.16);
+    const dashAttr = st.dash ? ` stroke-dasharray="${st.dash}"` : "";
+    if (a.box && a.box.length === 4) {
+      const pad = rBase * 0.25;
+      const x = Math.max(0, a.box[0] * W - pad);
+      const y = Math.max(0, a.box[1] * H - pad);
+      const rw = Math.max(rBase * 1.4, (a.box[2] - a.box[0]) * W + pad * 2);
+      const rh = Math.max(rBase * 1.4, (a.box[3] - a.box[1]) * H + pad * 2);
+      parts.push(
+        `<rect class="hl-item" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" rx="${(rBase * 0.45).toFixed(1)}" fill="${st.color}" fill-opacity="${fillOp}" stroke="${st.color}" stroke-opacity="0.85" stroke-width="${strokeW.toFixed(1)}"${dashAttr} data-tip="${esc(item.tip || "")}"><title>${esc(item.tip || "")}</title></rect>`
+      );
+    } else {
+      parts.push(
+        `<circle class="hl-item" cx="${(a.x * W).toFixed(1)}" cy="${(a.y * H).toFixed(1)}" r="${rBase.toFixed(1)}" fill="${st.color}" fill-opacity="${fillOp}" stroke="${st.color}" stroke-opacity="0.85" stroke-width="${strokeW.toFixed(1)}"${dashAttr} data-tip="${esc(item.tip || "")}"><title>${esc(item.tip || "")}</title></circle>`
+      );
+    }
+  });
+
+  if (!parts.length) return {svg: "", counts};
+  return {
+    svg: `<svg class="diff-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${parts.join("")}</svg>`,
+    counts,
+  };
+}
+
+function legendHtml(counts) {
+  const items = [];
+  if (counts.scaffold) items.push(`<span class="legend-item"><span class="dot scaffold"></span>骨架/元素差异</span>`);
+  if (counts.stereo) items.push(`<span class="legend-item"><span class="dot stereo"></span>立体构型差异</span>`);
+  if (counts.review) items.push(`<span class="legend-item"><span class="dot review"></span>复核异常位点</span>`);
+  if (counts.disputed) items.push(`<span class="legend-item"><span class="dot disputed"></span>候选分歧位点</span>`);
+  return items.length ? `<div class="legend">${items.join("")}</div>` : "";
+}
+
+function modeBarHtml(page, pageIndex) {
+  const rxns = page.reactions || [];
+  const frames = page.frames || [];
+  if (!rxns.length && frames.length < 2) return "";
+  const singleOn = !openReaction || openReaction.page !== pageIndex;
+  const pills = [
+    `<button type="button" class="mode-pill${singleOn ? " on" : ""}" id="mode-single">单结构 (${frames.length})</button>`,
+    ...rxns.map((r, idx) => {
+      const isOn = openReaction && openReaction.page === pageIndex && openReaction.reaction === idx;
+      const nr = (r.reactants || []).length;
+      const np = (r.products || []).length;
+      return `<button type="button" class="mode-pill rxn-pill${isOn ? " on" : ""}" data-open-rxn="${idx}">${esc(r.label || `步骤 ${idx + 1}`)} (${nr}→${np})</button>`;
+    }),
+    `<button type="button" class="mode-pill" id="add-rxn" title="手动从当前页组合一条新反应步骤">+ 组合反应</button>`,
+  ];
+  return `<div class="mode-bar">${pills.join("")}</div>`;
+}
+
+function reactionRenderHtml(rxn) {
+  if (!rxn) return "";
+  if (rxnLoading) {
+    return `<p class="hint">正在用 ChemDraw (ACS1996) 拼装整条反应式……</p>`;
+  }
+  if (rxn.ok && rxn.render) {
+    return `<div class="render"><div class="render-wrap"><img class="render-img" src="${esc(rxn.render)}" alt="反应式渲染"></div></div>`;
+  }
+  return `<p class="hint">${esc(rxn.reason || "选中反应物与产物框后，点右侧「更新反应式排版」生成 ChemDraw 预览。")}</p>`;
+}
+
+function reactionCardHtml(page, pageIndex, rxn, rxnIndex) {
+  const roleChips = (ids, cls, prefix) => (ids || []).length
+    ? (ids || []).map((fi) => `<span class="chip ${cls}">${prefix} #${fi + 1}</span>`).join("")
+    : `<span class="chip">无${prefix}</span>`;
+  const hasRender = Boolean(rxn.ok && rxn.render);
+  return `
+    <div class="chips">
+      ${roleChips(rxn.reactants, "role-r", "反应物")}
+      ${roleChips(rxn.agents, "role-a", "试剂")}
+      ${roleChips(rxn.products, "role-p", "产物")}
+    </div>
+    <p class="meta">点左侧识别框可循环切换该框角色：反应物 → 产物 → 试剂 → 移出。</p>
+    <div class="rxn-field">
+      <label for="rxn-arrow-kind">箭头类型</label>
+      <select id="rxn-arrow-kind">
+        <option value="forward"${rxn.arrow_kind !== "equilibrium" ? " selected" : ""}>单向反应箭头 (→)</option>
+        <option value="equilibrium"${rxn.arrow_kind === "equilibrium" ? " selected" : ""}>可逆平衡箭头 (⇌)</option>
+      </select>
+    </div>
+    <div class="rxn-field">
+      <label for="rxn-above">箭头上方条件</label>
+      <textarea id="rxn-above" placeholder="例如：Pd(OAc)2 (5 mol%), K2CO3">${esc(rxn.above_text || "")}</textarea>
+    </div>
+    <div class="rxn-field">
+      <label for="rxn-below">箭头下方条件 / 产率</label>
+      <textarea id="rxn-below" placeholder="例如：DMF, 80 °C, 12 h, 92%">${esc(rxn.below_text || "")}</textarea>
+    </div>
+    <div class="actions">
+      <button type="button" id="rxn-rerender" data-page="${pageIndex}" data-rxn="${rxnIndex}">更新反应式排版</button>
+      <button type="button" class="primary copy-rxn" data-kind="rxn_cdx" data-page="${pageIndex}" data-rxn="${rxnIndex}" ${hasRender ? "" : "disabled"}>复制整条反应式 (ChemDraw)</button>
+      <button type="button" class="copy-rxn" data-kind="rxn_smiles" data-page="${pageIndex}" data-rxn="${rxnIndex}" ${rxn.reaction_smiles ? "" : "disabled"}>复制反应 SMILES</button>
+      <button type="button" class="copy-rxn" data-kind="rxn_block" data-page="${pageIndex}" data-rxn="${rxnIndex}" ${rxn.rxn ? "" : "disabled"}>复制 RXN</button>
+    </div>
+    ${rxn.reaction_smiles ? `<p class="meta" style="word-break:break-all">反应 SMILES: ${esc(rxn.reaction_smiles)}</p>` : ""}
+  `;
+}
+
 function result() {
   const pages = job.pages || [];
   const page = pages[lit] || pages[0];
@@ -252,37 +521,112 @@ function result() {
     empty(job.reason || "没有结果。");
     return;
   }
-  const open = openFrame && openFrame.page === lit ? page.structures[page.frames[openFrame.frame].structure] : null;
+
+  const rxn = activeRxnForPage(page, lit);
+  const open = !rxn && openFrame && openFrame.page === lit
+    ? page.structures[page.frames[openFrame.frame].structure]
+    : null;
   const cands = (open && open.candidates) || [];
   if (openCandidate >= cands.length) openCandidate = 0;
   const active = (cands.length && cands[openCandidate]) ? cands[openCandidate] : open;
-  const candTabs = cands.length > 1
-    ? `<div class="cand-tabs">${cands.map((cand, idx) => {
-        const tag = idx === 0 ? " · 推荐" : "";
-        const eng = cand.label || cand.engine || "";
-        return `<button type="button" class="cand-tab${idx === openCandidate ? " on" : ""}" data-cand="${idx}">候选 ${idx + 1}${tag}${eng ? " (" + esc(eng) + ")" : ""}</button>`;
-      }).join("")}</div>`
-    : "";
-  const badges = open
-    ? [
-        ...((open.complexity || []).map((t) => `<span class="chip">${esc(t)}</span>`)),
-        ...(open.agreement ? [`<span class="chip">${esc(open.agreement)}</span>`] : []),
-      ].join("")
-    : "";
-  const badgeRow = badges ? `<div class="chips">${badges}</div>` : "";
-  const render = active && active.render
-    ? `${badgeRow}${candTabs}<div class="render"><img src="${esc(active.render)}" alt="渲染"></div>`
-    : `${badgeRow}${candTabs}<p class="hint">${active ? esc(active.reason || "这一框没有渲染。") : "点左边的识别框，展开对应的渲染。"}</p>`;
-  const overlap = openHits.length > 1 ? `<p class="hint">这里叠着 ${openHits.length} 个框。再点一次，换成下一个。</p>` : "";
-  const card = active ? cardHtml(active, lit, page.frames[openFrame.frame].structure, openFrame.frame, openCandidate, !!(open && open.pending)) : `<p class="hint">选中一个框之后，这里可以复制。</p>`;
+
+  let renderHeadTools = "";
+  let renderBody = "";
+  let card = "";
+
+  if (rxn) {
+    renderHeadTools = `<span class="chip role-p">${esc(rxn.label || "反应式")}</span>`;
+    renderBody = reactionRenderHtml(rxn);
+    card = reactionCardHtml(page, lit, rxn, openReaction.reaction);
+  } else {
+    const candTabs = cands.length > 1
+      ? `<div class="cand-tabs">${cands.map((cand, idx) => {
+          const tag = idx === 0 ? " · 推荐" : "";
+          const eng = cand.label || cand.engine || "";
+          return `<button type="button" class="cand-tab${idx === openCandidate ? " on" : ""}" data-cand="${idx}">候选 ${idx + 1}${tag}${eng ? " (" + esc(eng) + ")" : ""}</button>`;
+        }).join("")}</div>`
+      : "";
+    const badges = open
+      ? [
+          ...((open.complexity || []).map((t) => `<span class="chip">${esc(t)}</span>`)),
+          ...(open.agreement ? [`<span class="chip">${esc(open.agreement)}</span>`] : []),
+        ].join("")
+      : "";
+    const badgeRow = badges ? `<div class="chips">${badges}</div>` : "";
+    const diffSummary = active && active.diff && active.diff.summary
+      ? `<div class="diff-summary">${esc(active.diff.summary)}</div>`
+      : "";
+
+    const hasCrop = Boolean(active && active.crop_url);
+    const hasHlData = Boolean(
+      active && (
+        ((active.diff && ((active.diff.atoms || []).length || (active.diff.bonds || []).length)) ||
+         (active.issues && ((active.issues.atoms || []).length || (active.issues.bonds || []).length)))
+      )
+    );
+    if (active && active.render) {
+      const hlBtn = hasHlData
+        ? `<button type="button" class="small toggle${showHighlight ? " on" : ""}" id="toggle-hl" aria-pressed="${showHighlight}">差异高亮</button>`
+        : "";
+      const cmpSeg = hasCrop
+        ? `<div class="seg" role="group" aria-label="原图比对">
+            <button type="button" class="${compareView === "render" ? "on" : ""}" data-cmp="render">重绘图</button>
+            <button type="button" class="${compareView === "overlay" ? "on" : ""}" data-cmp="overlay">叠影</button>
+            <button type="button" class="${compareView === "crop" ? "on" : ""}" data-cmp="crop">原图</button>
+           </div>`
+        : "";
+      renderHeadTools = `${hlBtn}${cmpSeg}`;
+
+      if (compareView === "crop" && hasCrop) {
+        renderBody = `${badgeRow}${candTabs}${diffSummary}<div class="render"><div class="render-wrap"><img class="render-img" src="${esc(active.crop_url)}" alt="原图裁图"></div></div>`;
+      } else if (compareView === "overlay" && hasCrop) {
+        renderBody = `${badgeRow}${candTabs}${diffSummary}
+          <div class="render">
+            <div class="overlay-stage">
+              <img class="ov-base" src="${esc(active.crop_url)}" alt="原图底图">
+              <img class="ov-top" id="ov-top-img" src="${esc(active.render)}" alt="重绘叠影" style="opacity:${overlayAlpha.toFixed(2)}">
+            </div>
+          </div>
+          <div class="overlay-ctrl">
+            <span>原图</span>
+            <input type="range" id="ov-slider" min="0" max="1" step="0.02" value="${overlayAlpha.toFixed(2)}" aria-label="叠影透明度">
+            <span>重绘</span>
+            <button type="button" class="small" id="peek-crop">按住看原图</button>
+          </div>`;
+      } else {
+        const built = buildDiffSvg(active);
+        renderBody = `${badgeRow}${candTabs}${diffSummary}
+          <div class="render">
+            <div class="render-wrap">
+              <img class="render-img" src="${esc(active.render)}" alt="渲染">
+              ${built.svg}
+              <div class="diff-tip" id="diff-tip"></div>
+            </div>
+          </div>
+          ${legendHtml(built.counts)}`;
+      }
+    } else {
+      renderBody = `${badgeRow}${candTabs}<p class="hint">${active ? esc(active.reason || "这一框没有渲染。") : "点左边的识别框，展开对应的渲染。"}</p>`;
+    }
+
+    const overlap = openHits.length > 1 ? `<p class="hint">这里叠着 ${openHits.length} 个框。再点一次，换成下一个。</p>` : "";
+    renderBody = overlap + renderBody;
+    card = active
+      ? cardHtml(active, lit, page.frames[openFrame.frame].structure, openFrame.frame, openCandidate, !!(open && open.pending))
+      : `<p class="hint">选中一个框之后，这里可以复制。</p>`;
+  }
+
   const tone = job.status === "ready" ? "status" : "status bad";
   const zoomBtn = job.kind === "pdf" ? `<button type="button" class="small toggle${zoomed ? " on" : ""}" id="zoom" aria-pressed="${zoomed}">${zoomed ? "适应" : "放大"}</button>` : "";
+  const colOpen = Boolean(open || rxn);
+
   document.getElementById("main").innerHTML = `
-    <p class="${tone}">${esc(job.name || "")}　${esc(job.reason || "")}</p>
-    <div class="columns${open ? " open" : ""}">
+    <div class="status-bar"><p class="${tone}">${esc(job.name || "")}　${esc(job.reason || "")}</p></div>
+    ${modeBarHtml(page, lit)}
+    <div class="columns${colOpen ? " open" : ""}">
       <section class="panel"><div class="panel-head"><h2>来源</h2><div class="panel-tools">${zoomBtn}<button type="button" class="small toggle${drawMode ? " on" : ""}" id="draw" aria-pressed="${drawMode}">框选</button></div></div>${drawMode ? `<p class="hint">在页面上拖出一个框，松开后识别这一块。框住一个已有的框，会替换它。按 Esc 退出。</p>` : ""}${sourceHtml(page, lit)}</section>
-      <section class="panel"><h2>渲染</h2>${overlap}${render}</section>
-      <section class="panel"><h2>结果</h2>${card}</section>
+      <section class="panel"><div class="panel-head"><h2>${rxn ? "反应式预览" : "渲染"}</h2><div class="panel-tools">${renderHeadTools}</div></div>${renderBody}</section>
+      <section class="panel"><h2>${rxn ? "反应式结果" : "结果"}</h2>${card}</section>
     </div>`;
   bindResult();
 }
@@ -316,32 +660,143 @@ function goToPage(nextIndex) {
   openFrame = null;
   openHits = [];
   openCandidate = 0;
+  openReaction = null;
+  result();
+}
+
+async function openReactionStep(pageIndex, rxnIndex) {
+  openReaction = {page: pageIndex, reaction: rxnIndex};
+  openFrame = null;
+  openHits = [];
+  const page = job.pages[pageIndex];
+  const rxn = (page.reactions || [])[rxnIndex];
+  if (rxn && !rxn.render && ((rxn.reactants || []).length || (rxn.products || []).length)) {
+    await renderReactionStep(pageIndex, rxnIndex, {});
+    return;
+  }
+  result();
+}
+
+async function renderReactionStep(pageIndex, rxnIndex, updates) {
+  if (busy) { toast("等这一份识别完。"); return; }
+  busy = true;
+  rxnLoading = true;
+  result();
+  try {
+    const response = await fetch("/api/render-reaction", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({page: pageIndex, reaction: rxnIndex, ...updates}),
+    });
+    const payload = await response.json();
+    busy = false;
+    rxnLoading = false;
+    if (!payload.ok) {
+      toast(payload.message || "反应式渲染失败。");
+      result();
+      return;
+    }
+    job = payload.view;
+    if (job.focus_reaction) {
+      lit = job.focus_reaction.page;
+      openReaction = {page: job.focus_reaction.page, reaction: job.focus_reaction.reaction};
+    }
+    result();
+  } catch (err) {
+    busy = false;
+    rxnLoading = false;
+    toast("反应式排版失败。");
+    result();
+  }
+}
+
+function cycleFrameRoleInRxn(page, rxn, frameIndex) {
+  const r = new Set(rxn.reactants || []);
+  const a = new Set(rxn.agents || []);
+  const p = new Set(rxn.products || []);
+  if (r.has(frameIndex)) {
+    r.delete(frameIndex);
+    p.add(frameIndex);
+  } else if (p.has(frameIndex)) {
+    p.delete(frameIndex);
+    a.add(frameIndex);
+  } else if (a.has(frameIndex)) {
+    a.delete(frameIndex);
+  } else {
+    r.add(frameIndex);
+  }
+  rxn.reactants = Array.from(r).sort((x, y) => x - y);
+  rxn.agents = Array.from(a).sort((x, y) => x - y);
+  rxn.products = Array.from(p).sort((x, y) => x - y);
+  rxn.render = "";
+  rxn.ok = false;
   result();
 }
 
 function bindResult() {
   const range = document.querySelector(".pager input");
-  if (range) {
-    range.addEventListener("input", () => goToPage(Number(range.value)));
-  }
+  if (range) range.addEventListener("input", () => goToPage(Number(range.value)));
   const prev = document.getElementById("prev-page");
   if (prev) prev.addEventListener("click", () => goToPage(lit - 1));
   const next = document.getElementById("next-page");
   if (next) next.addEventListener("click", () => goToPage(lit + 1));
   const zoom = document.getElementById("zoom");
-  if (zoom) {
-    zoom.addEventListener("click", () => {
-      zoomed = !zoomed;
-      result();
-    });
-  }
+  if (zoom) zoom.addEventListener("click", () => { zoomed = !zoomed; result(); });
   const draw = document.getElementById("draw");
-  if (draw) {
-    draw.addEventListener("click", () => {
-      drawMode = !drawMode;
-      result();
+  if (draw) draw.addEventListener("click", () => { drawMode = !drawMode; result(); });
+
+  const modeSingle = document.getElementById("mode-single");
+  if (modeSingle) modeSingle.addEventListener("click", () => { openReaction = null; result(); });
+  document.querySelectorAll("[data-open-rxn]").forEach((btn) => {
+    btn.addEventListener("click", () => openReactionStep(lit, Number(btn.dataset.openRxn)));
+  });
+  const addRxn = document.getElementById("add-rxn");
+  if (addRxn) {
+    addRxn.addEventListener("click", () => renderReactionStep(lit, 0, {create: true}));
+  }
+
+  document.querySelectorAll(".rxn-arrow-badge").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openReactionStep(Number(btn.dataset.rxnPage), Number(btn.dataset.rxn));
+    });
+  });
+
+  const toggleHl = document.getElementById("toggle-hl");
+  if (toggleHl) toggleHl.addEventListener("click", () => { showHighlight = !showHighlight; result(); });
+  document.querySelectorAll("[data-cmp]").forEach((btn) => {
+    btn.addEventListener("click", () => { compareView = btn.dataset.cmp; result(); });
+  });
+
+  const ovSlider = document.getElementById("ov-slider");
+  const ovTop = document.getElementById("ov-top-img");
+  if (ovSlider && ovTop) {
+    ovSlider.addEventListener("input", () => {
+      overlayAlpha = Number(ovSlider.value);
+      ovTop.style.opacity = overlayAlpha.toFixed(2);
     });
   }
+  const peek = document.getElementById("peek-crop");
+  if (peek && ovTop) {
+    peek.addEventListener("mousedown", () => { ovTop.style.opacity = "0"; });
+    const restore = () => { ovTop.style.opacity = overlayAlpha.toFixed(2); };
+    peek.addEventListener("mouseup", restore);
+    peek.addEventListener("mouseleave", restore);
+  }
+
+  const tipNode = document.getElementById("diff-tip");
+  if (tipNode) {
+    document.querySelectorAll(".hl-item").forEach((el) => {
+      el.addEventListener("mouseenter", () => {
+        const t = el.getAttribute("data-tip") || "";
+        if (!t) return;
+        tipNode.textContent = t;
+        tipNode.style.display = "block";
+      });
+      el.addEventListener("mouseleave", () => { tipNode.style.display = "none"; });
+    });
+  }
+
   document.querySelectorAll(".force-rec").forEach((button) => {
     button.addEventListener("click", async () => {
       if (busy) { toast("等这一份识别完。"); return; }
@@ -352,10 +807,12 @@ function bindResult() {
       await recognizeDrawn(pIdx, frame.box);
     });
   });
+
   document.querySelectorAll(".sheet").forEach((sheet) => bindDrawing(sheet));
   document.querySelectorAll(".sheet").forEach((sheet) => {
     sheet.addEventListener("click", (event) => {
       if (drawMode) return;
+      if (event.target.closest(".rxn-arrow-badge")) return;
       const button = event.target.closest(".frame");
       const img = sheet.querySelector("img");
       const rect = img.getBoundingClientRect();
@@ -370,6 +827,13 @@ function bindResult() {
         hits = hitsAt(page, x, y);
       }
       if (!hits.length) return;
+
+      const rxn = activeRxnForPage(page, pageIndex);
+      if (rxn) {
+        cycleFrameRoleInRxn(page, rxn, hits[0]);
+        return;
+      }
+
       const same = openFrame && openFrame.page === pageIndex && hits.includes(openFrame.frame);
       if (same && hits.length === 1) {
         openFrame = null;
@@ -382,22 +846,73 @@ function bindResult() {
         openFrame = {page: pageIndex, frame: hits[0]};
         openHits = hits;
       }
-      openCandidate = 0;
+      const nextSt = openFrame ? page.structures[page.frames[openFrame.frame].structure] : null;
+      openCandidate = Number((nextSt && nextSt.selected_candidate) || 0);
       result();
     });
   });
+
   document.querySelectorAll(".cand-tab").forEach((button) => {
-    button.addEventListener("click", () => {
+    button.addEventListener("click", async () => {
       openCandidate = Number(button.dataset.cand || 0);
+      if (openFrame) {
+        try {
+          const resp = await fetch("/api/select-candidate", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({page: openFrame.page, frame: openFrame.frame, candidate: openCandidate}),
+          });
+          const payload = await resp.json();
+          if (payload.ok && payload.view) job = payload.view;
+        } catch (err) { /* keep local selection */ }
+      }
       result();
     });
   });
+
   const deepBtn = document.getElementById("deep-rec");
   if (deepBtn) {
     deepBtn.addEventListener("click", () => {
       deepRecognize(Number(deepBtn.dataset.page), Number(deepBtn.dataset.frame));
     });
   }
+
+  const rerenderBtn = document.getElementById("rxn-rerender");
+  if (rerenderBtn) {
+    rerenderBtn.addEventListener("click", () => {
+      const pIdx = Number(rerenderBtn.dataset.page);
+      const rIdx = Number(rerenderBtn.dataset.rxn);
+      const rxn = (job.pages[pIdx].reactions || [])[rIdx];
+      const aboveEl = document.getElementById("rxn-above");
+      const belowEl = document.getElementById("rxn-below");
+      const kindEl = document.getElementById("rxn-arrow-kind");
+      renderReactionStep(pIdx, rIdx, {
+        reactants: rxn.reactants || [],
+        agents: rxn.agents || [],
+        products: rxn.products || [],
+        above_text: aboveEl ? aboveEl.value : (rxn.above_text || ""),
+        below_text: belowEl ? belowEl.value : (rxn.below_text || ""),
+        arrow_kind: kindEl ? kindEl.value : (rxn.arrow_kind || "forward"),
+      });
+    });
+  }
+
+  document.querySelectorAll(".copy-rxn").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const response = await fetch("/api/copy", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          page: Number(button.dataset.page),
+          reaction: Number(button.dataset.rxn),
+          kind: button.dataset.kind,
+        }),
+      });
+      const payload = await response.json();
+      toast(payload.message || "复制失败。");
+    });
+  });
+
   document.querySelectorAll(".copy").forEach((button) => {
     button.addEventListener("click", async () => {
       const response = await fetch("/api/copy", {
@@ -474,6 +989,7 @@ async function recognizeDrawn(pageIndex, box) {
       return;
     }
     job = payload.view;
+    openReaction = null;
     if (job.focus) {
       lit = job.focus.page;
       openFrame = {page: job.focus.page, frame: job.focus.frame};
@@ -500,7 +1016,7 @@ document.addEventListener("keydown", (event) => {
   }
   if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && job && job.kind === "pdf" && !busy && !drawMode) {
     const tag = (event.target && event.target.tagName) || "";
-    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     goToPage(lit + (event.key === "ArrowRight" ? 1 : -1));
   }
 });
@@ -543,6 +1059,8 @@ async function take(response, name) {
   openFrame = null;
   openHits = [];
   openCandidate = 0;
+  openReaction = null;
+  compareView = "render";
   drawMode = false;
   zoomed = false;
   if (!job.pages) job.pages = [];

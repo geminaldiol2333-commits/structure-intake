@@ -34,22 +34,31 @@ function Install-Python {
     return Find-Python
 }
 
-function Copy-Or-Download($Name, $Url, $Legacy) {
+function Copy-Or-Download($Name, $Url, $Legacy, $MinSize = 500MB, $Optional = $false) {
     $dest = Join-Path $ModelDir $Name
-    if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt 500MB)) {
+    if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt $MinSize)) {
         Write-Host "模型已在 $dest"
         return
     }
-    if ($Legacy -and (Test-Path $Legacy) -and ((Get-Item $Legacy).Length -gt 500MB)) {
+    if ($Legacy -and (Test-Path $Legacy) -and ((Get-Item $Legacy).Length -gt $MinSize)) {
         Write-Host "本机已有模型，跳过下载：$Legacy"
         return
     }
-    Write-Host "正在下载 $Name （约 1 GB）..."
+    Write-Host "正在下载 $Name ..."
     $part = "$dest.part"
-    & curl.exe -L --fail --retry 3 --progress-bar -o $part $Url
-    if ($LASTEXITCODE -ne 0) { throw "下载失败：$Url" }
-    Move-Item -Force $part $dest
-    Write-Host "已保存 $dest"
+    try {
+        & curl.exe -L --fail --retry 3 --progress-bar -o $part $Url
+        if ($LASTEXITCODE -ne 0) { throw "下载失败：$Url" }
+        Move-Item -Force $part $dest
+        Write-Host "已保存 $dest"
+    } catch {
+        if ($Optional) {
+            Write-Host "可选模型 $Name 下载失败，将自动回退至内置自适应 OpenCV 检测。" -ForegroundColor Yellow
+            if (Test-Path $part) { Remove-Item -Force $part -ErrorAction SilentlyContinue }
+        } else {
+            throw
+        }
+    }
 }
 
 try {
@@ -90,6 +99,14 @@ try {
     Copy-Or-Download "swin_base_char_aux_1m680k.pth" `
         "https://huggingface.co/yujieq/MolScribe/resolve/main/swin_base_char_aux_1m680k.pth" `
         "D:\AI_Tools\models\MolScribe\swin_base_char_aux_1m680k.pth"
+    Copy-Or-Download "moldet_v2_yolo11n_640_general.onnx" `
+        "https://huggingface.co/UniParser/MolDetv2/resolve/main/moldet_v2_yolo11n_640_general.onnx" `
+        "D:\AI_Tools\models\MolDetv2\moldet_v2_yolo11n_640_general.onnx" `
+        5MB $true
+    Copy-Or-Download "moldet_v2_yolo11n_960_doc.onnx" `
+        "https://huggingface.co/UniParser/MolDetv2/resolve/main/moldet_v2_yolo11n_960_doc.onnx" `
+        "D:\AI_Tools\models\MolDetv2\moldet_v2_yolo11n_960_doc.onnx" `
+        5MB $true
 
     Write-Host ""
     Write-Host "准备完成。可以从开始菜单或桌面打开「结构式提取」。"
